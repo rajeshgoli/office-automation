@@ -31,6 +31,10 @@ pub struct StateConfig {
     pub co2_critical_ppm: i64,
     pub co2_refresh_target_ppm: i64,
     pub contact_sensors_enabled: bool,
+    /// How long after the door opens (while AWAY) Mac activity still counts
+    /// as an arrival. Outside that window it takes motion to arrive, so a
+    /// remote session (VNC) cannot mark an empty room PRESENT.
+    pub mac_arrival_window_seconds: f64,
 }
 
 impl StateConfig {
@@ -56,6 +60,7 @@ impl StateConfig {
             co2_critical_ppm: thresholds.co2_critical_ppm,
             co2_refresh_target_ppm: thresholds.co2_refresh_target_ppm,
             contact_sensors_enabled: room_mode.contact_sensors_enabled,
+            mac_arrival_window_seconds: thresholds.mac_arrival_window_seconds as f64,
         }
     }
 }
@@ -74,6 +79,7 @@ impl Default for StateConfig {
             co2_critical_ppm: 2000,
             co2_refresh_target_ppm: 500,
             contact_sensors_enabled: true,
+            mac_arrival_window_seconds: 600.0,
         }
     }
 }
@@ -193,6 +199,7 @@ pub struct StateMachine {
     suppress_next_door_close_departure: bool,
     last_activity_time: f64,
     last_manual_away_at: Option<f64>,
+    door_opened_while_away_at: Option<f64>,
 }
 
 impl StateMachine {
@@ -210,6 +217,7 @@ impl StateMachine {
             suppress_next_door_close_departure: false,
             last_activity_time: now,
             last_manual_away_at: None,
+            door_opened_while_away_at: None,
         }
     }
 
@@ -264,6 +272,30 @@ impl StateMachine {
             && self.sensors.motion_last_seen > self.sensors.door_last_changed;
 
         mac_presence || motion_inside
+    }
+
+    /// Whether the signals justify AWAY -> PRESENT with the door closed. Motion
+    /// inside always does. Mac activity does only shortly after the door
+    /// opened while AWAY: activity with no arrival through the door is a
+    /// remote session, not someone at the desk.
+    fn arrival_signal_active_at(&self, now: f64) -> bool {
+        if !self.config.contact_sensors_enabled {
+            return self.presence_signal_active_at(now);
+        }
+
+        let motion_age = now - self.sensors.motion_last_seen;
+        let motion_recent =
+            self.sensors.motion_detected || motion_age < self.config.motion_timeout_seconds;
+        let motion_inside = motion_recent
+            && !self.sensors.door_open
+            && self.sensors.motion_last_seen > self.sensors.door_last_changed;
+        let mac_presence = self.sensors.external_monitor
+            && self.sensors.mac_last_active > self.sensors.door_last_changed;
+        let arrived_through_door = self
+            .door_opened_while_away_at
+            .is_some_and(|opened_at| now - opened_at <= self.config.mac_arrival_window_seconds);
+
+        motion_inside || (mac_presence && arrived_through_door)
     }
 
     fn signal_recent_at(&self, timestamp: f64, now: f64) -> bool {
@@ -346,7 +378,7 @@ impl StateMachine {
             }
         } else {
             let presence_signal_active = self.presence_signal_active_at(now);
-            if self.state == OccupancyState::Away && presence_signal_active {
+            if self.state == OccupancyState::Away && self.arrival_signal_active_at(now) {
                 self.transition_to(OccupancyState::Present)
             } else if !self.config.contact_sensors_enabled
                 && self.state == OccupancyState::Present
@@ -428,6 +460,9 @@ impl StateMachine {
         if previous_open != is_open {
             if is_open {
                 self.sensors.door_opened_at = now;
+                if self.state == OccupancyState::Away {
+                    self.door_opened_while_away_at = Some(now);
+                }
             } else {
                 self.sensors.door_closed_at = now;
             }
@@ -557,6 +592,9 @@ impl StateMachine {
             return None;
         }
         self.state = new_state;
+        if new_state == OccupancyState::Present {
+            self.door_opened_while_away_at = None;
+        }
         Some(StateTransition {
             old_state,
             new_state,
@@ -605,9 +643,48 @@ mod tests {
     }
 
     #[test]
+    fn mac_activity_without_arrival_through_door_stays_away() {
+        // A remote session (VNC) at the desk Mac, with the door shut since
+        // well before: no arrival, so the room stays AWAY.
+        let mut machine = StateMachine::new(StateConfig::default(), 1_000.0);
+        machine.update_door(true, 1_008.0);
+        machine.update_door(false, 1_010.0);
+
+        assert_eq!(machine.update_mac_occupancy(1_700.0, true, 1_700.0), None);
+        assert_eq!(machine.state, OccupancyState::Away);
+    }
+
+    #[test]
+    fn mac_activity_after_leaving_through_door_stays_away() {
+        // Leave (the door opens while PRESENT), get marked AWAY, then connect
+        // over VNC a minute later: the door opening was a departure.
+        let mut machine = StateMachine::new(fast_departure_config(), 1_000.0);
+        machine.update_motion(true, 1_000.0);
+        assert_eq!(machine.state, OccupancyState::Present);
+        machine.update_motion(false, 1_001.0);
+        machine.update_door(true, 1_100.0);
+        machine.update_door(false, 1_102.0);
+        assert!(machine.advance_timers(1_113.0).is_some());
+        assert_eq!(machine.state, OccupancyState::Away);
+
+        assert_eq!(machine.update_mac_occupancy(1_170.0, true, 1_170.0), None);
+        assert_eq!(machine.state, OccupancyState::Away);
+    }
+
+    #[test]
+    fn motion_inside_still_arrives_without_mac_or_recent_door() {
+        let mut machine = StateMachine::new(StateConfig::default(), 1_000.0);
+        machine.update_door(false, 1_010.0);
+        let transition = machine.update_motion(true, 2_000.0);
+        assert_eq!(machine.state, OccupancyState::Present);
+        assert!(transition.is_some());
+    }
+
+    #[test]
     fn mac_activity_after_door_event_transitions_to_present() {
         let mut machine = StateMachine::new(StateConfig::default(), 1_000.0);
-        machine.sensors.door_last_changed = 1_010.0;
+        machine.update_door(true, 1_008.0);
+        machine.update_door(false, 1_010.0);
 
         assert_eq!(machine.update_mac_occupancy(1_005.0, true, 1_020.0), None);
         assert_eq!(machine.state, OccupancyState::Away);

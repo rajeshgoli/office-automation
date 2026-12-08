@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::{config::ThresholdsConfig, state::OccupancyState};
+use crate::{config::ThresholdsConfig, state::OccupancyState, status::TemperatureBands};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VentilationSpeed {
@@ -781,25 +781,30 @@ impl ErvPolicyState {
     }
 }
 
+/// Decide the next HVAC band step. The heat band depends on occupancy: the
+/// normal band while PRESENT, the away (setback) band while AWAY, at any hour.
 pub fn get_hvac_band_action(
     temp_f: Option<f64>,
     hvac_mode: HvacMode,
     state: OccupancyState,
     erv_running: bool,
     min_temp_f: f64,
-    within_occupancy_hours: bool,
-    heat_off_temp_f: f64,
-    heat_on_temp_f: f64,
-    cool_on_temp_f: f64,
-    cool_off_temp_f: f64,
+    bands: &TemperatureBands,
 ) -> Option<HvacBandAction> {
     let temp_f = temp_f?;
+    let (heat_on_temp_f, heat_off_temp_f) = match state {
+        OccupancyState::Present => (bands.heat_on_temp_f as f64, bands.heat_off_temp_f as f64),
+        OccupancyState::Away => (
+            bands.away_heat_on_temp_f as f64,
+            bands.away_heat_off_temp_f as f64,
+        ),
+    };
 
     if hvac_mode == HvacMode::Heat && temp_f >= heat_off_temp_f {
         return Some(HvacBandAction::PauseHeat);
     }
 
-    if hvac_mode == HvacMode::Cool && temp_f <= cool_off_temp_f {
+    if hvac_mode == HvacMode::Cool && temp_f <= bands.cool_off_temp_f as f64 {
         return Some(HvacBandAction::StopCool);
     }
 
@@ -808,19 +813,13 @@ pub fn get_hvac_band_action(
     }
 
     if temp_f <= heat_on_temp_f {
-        if state == OccupancyState::Away {
-            if erv_running && temp_f > min_temp_f {
-                return None;
-            }
-            if !within_occupancy_hours {
-                return None;
-            }
+        if state == OccupancyState::Away && erv_running && temp_f > min_temp_f {
+            return None;
         }
-
         return Some(HvacBandAction::StartHeat);
     }
 
-    if state == OccupancyState::Present && temp_f > cool_on_temp_f {
+    if state == OccupancyState::Present && temp_f > bands.cool_on_temp_f as f64 {
         return Some(HvacBandAction::StartCool);
     }
 
@@ -1725,8 +1724,20 @@ mod tests {
         );
     }
 
+    fn bands(heat_on: i64, heat_off: i64, cool_off: i64, cool_on: i64) -> TemperatureBands {
+        TemperatureBands {
+            heat_on_temp_f: heat_on,
+            heat_off_temp_f: heat_off,
+            cool_off_temp_f: cool_off,
+            cool_on_temp_f: cool_on,
+            away_heat_on_temp_f: 55,
+            away_heat_off_temp_f: 58,
+        }
+    }
+
     #[test]
     fn hvac_band_action_matches_python_helper() {
+        let bands = bands(71, 75, 78, 81);
         assert_eq!(
             get_hvac_band_action(
                 Some(75.2),
@@ -1734,11 +1745,7 @@ mod tests {
                 OccupancyState::Present,
                 false,
                 68.0,
-                true,
-                75.0,
-                71.0,
-                81.0,
-                78.0,
+                &bands,
             ),
             Some(HvacBandAction::PauseHeat)
         );
@@ -1749,11 +1756,7 @@ mod tests {
                 OccupancyState::Away,
                 true,
                 68.0,
-                true,
-                75.0,
-                71.0,
-                81.0,
-                78.0,
+                &bands,
             ),
             None
         );
@@ -1764,11 +1767,7 @@ mod tests {
                 OccupancyState::Present,
                 false,
                 68.0,
-                true,
-                75.0,
-                71.0,
-                81.0,
-                78.0,
+                &bands,
             ),
             Some(HvacBandAction::StartCool)
         );
@@ -1779,11 +1778,7 @@ mod tests {
                 OccupancyState::Present,
                 false,
                 68.0,
-                true,
-                75.0,
-                71.0,
-                81.0,
-                78.0,
+                &bands,
             ),
             Some(HvacBandAction::StopCool)
         );
@@ -1791,38 +1786,62 @@ mod tests {
 
     #[test]
     fn hvac_band_starts_heat_from_off_without_a_prior_heat_pause() {
-        let start = |temp_f, state, erv_running, within_occupancy_hours| {
+        let bands = bands(68, 72, 75, 78);
+        let start = |temp_f, state, erv_running| {
             get_hvac_band_action(
                 Some(temp_f),
                 HvacMode::Off,
                 state,
                 erv_running,
                 68.0,
-                within_occupancy_hours,
-                72.0,
-                68.0,
-                78.0,
-                75.0,
+                &bands,
             )
         };
 
         assert_eq!(
-            start(67.5, OccupancyState::Present, false, true),
+            start(67.5, OccupancyState::Present, false),
             Some(HvacBandAction::StartHeat)
         );
         assert_eq!(
-            start(68.0, OccupancyState::Present, false, false),
+            start(68.0, OccupancyState::Present, false),
             Some(HvacBandAction::StartHeat)
         );
-        assert_eq!(start(68.1, OccupancyState::Present, false, true), None);
+        assert_eq!(start(68.1, OccupancyState::Present, false), None);
+    }
+
+    #[test]
+    fn hvac_band_uses_away_setback_band_while_away() {
+        let bands = bands(67, 69, 77, 80);
+        let action = |temp_f, mode, erv_running| {
+            get_hvac_band_action(
+                Some(temp_f),
+                mode,
+                OccupancyState::Away,
+                erv_running,
+                68.0,
+                &bands,
+            )
+        };
+
+        // Below the present band but above the away band: stay off.
+        assert_eq!(action(62.0, HvacMode::Off, false), None);
+        assert_eq!(action(55.1, HvacMode::Off, false), None);
+        // At or below the away heat-on temperature: heat, ERV or not.
         assert_eq!(
-            start(67.5, OccupancyState::Away, false, true),
+            action(55.0, HvacMode::Off, false),
             Some(HvacBandAction::StartHeat)
         );
-        assert_eq!(start(67.5, OccupancyState::Away, false, false), None);
         assert_eq!(
-            start(67.5, OccupancyState::Away, true, true),
+            action(54.0, HvacMode::Off, true),
             Some(HvacBandAction::StartHeat)
         );
+        // Heat left running from a PRESENT stretch pauses at the away top.
+        assert_eq!(
+            action(58.0, HvacMode::Heat, false),
+            Some(HvacBandAction::PauseHeat)
+        );
+        assert_eq!(action(57.9, HvacMode::Heat, false), None);
+        // Never starts cooling while away.
+        assert_eq!(action(85.0, HvacMode::Off, false), None);
     }
 }

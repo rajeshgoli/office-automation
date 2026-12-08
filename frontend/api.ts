@@ -142,6 +142,8 @@ export interface ApiStatus {
     hvac_setpoint_f: number | null;
     hvac_expires_in: number | null;
   };
+  notifications?: AppNotification[];
+  sensor_health?: SensorHealth[];
 }
 
 export interface HVACTemperatureBands {
@@ -149,6 +151,28 @@ export interface HVACTemperatureBands {
   heat_off_temp_f: number;
   cool_off_temp_f: number;
   cool_on_temp_f: number;
+  away_heat_on_temp_f: number;
+  away_heat_off_temp_f: number;
+}
+
+export interface AppNotification {
+  id: string;
+  type: string;
+  severity: 'info' | 'warning' | 'critical' | string;
+  title: string;
+  message: string;
+  created_at: string | null;
+  active: boolean;
+  runbook_path: string | null;
+}
+
+export interface SensorHealth {
+  sensor: string;
+  label: string;
+  last_report_at: string | null;
+  battery: number | null;
+  stale: boolean;
+  battery_low: boolean;
 }
 
 export interface ApiEvent {

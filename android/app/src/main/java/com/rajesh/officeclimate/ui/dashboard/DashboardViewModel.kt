@@ -221,47 +221,38 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         band: String,
         action: String,
         delta: Int,
-    ): TemperatureBands {
-        var heatOn = bands.heatOnTempF
-        var heatOff = bands.heatOffTempF
-        var coolOff = bands.coolOffTempF
-        var coolOn = bands.coolOnTempF
+    ): TemperatureBands = when (band) {
+        "heat" -> adjustBand(bands.heatOnTempF, bands.heatOffTempF, action, delta, 45..85, 46..90)
+            .let { (low, high) -> bands.copy(heatOnTempF = low, heatOffTempF = high) }
+        "away" -> adjustBand(bands.awayHeatOnTempF, bands.awayHeatOffTempF, action, delta, 45..85, 46..90)
+            .let { (low, high) -> bands.copy(awayHeatOnTempF = low, awayHeatOffTempF = high) }
+        else -> adjustBand(bands.coolOffTempF, bands.coolOnTempF, action, delta, 55..95, 56..100)
+            .let { (low, high) -> bands.copy(coolOffTempF = low, coolOnTempF = high) }
+    }
 
-        if (band == "heat") {
-            if (action == "shift") {
-                heatOn += delta
-                heatOff += delta
-            } else {
-                heatOn -= delta
-                heatOff += delta
-            }
-            heatOn = heatOn.coerceIn(45, 85)
-            heatOff = heatOff.coerceIn(46, 90)
-            if (heatOff <= heatOn) {
-                heatOff = (heatOn + 1).coerceIn(46, 90)
-                heatOn = (heatOff - 1).coerceIn(45, 85)
-            }
+    private fun adjustBand(
+        lowStart: Int,
+        highStart: Int,
+        action: String,
+        delta: Int,
+        lowRange: IntRange,
+        highRange: IntRange,
+    ): Pair<Int, Int> {
+        var low = lowStart
+        var high = highStart
+        if (action == "shift") {
+            low += delta
+            high += delta
         } else {
-            if (action == "shift") {
-                coolOff += delta
-                coolOn += delta
-            } else {
-                coolOff -= delta
-                coolOn += delta
-            }
-            coolOff = coolOff.coerceIn(55, 95)
-            coolOn = coolOn.coerceIn(56, 100)
-            if (coolOn <= coolOff) {
-                coolOn = (coolOff + 1).coerceIn(56, 100)
-                coolOff = (coolOn - 1).coerceIn(55, 95)
-            }
+            low -= delta
+            high += delta
         }
-
-        return TemperatureBands(
-            heatOnTempF = heatOn,
-            heatOffTempF = heatOff,
-            coolOffTempF = coolOff,
-            coolOnTempF = coolOn,
-        )
+        low = low.coerceIn(lowRange)
+        high = high.coerceIn(highRange)
+        if (high <= low) {
+            high = (low + 1).coerceIn(highRange)
+            low = (high - 1).coerceIn(lowRange)
+        }
+        return low to high
     }
 }

@@ -186,7 +186,7 @@ fun QuickControls(
                             color = TextPrimary,
                         )
                         Text(
-                            "Heat ${bands.heatOnTempF}-${bands.heatOffTempF}°F · Cool ${bands.coolOffTempF}-${bands.coolOnTempF}°F",
+                            "Heat ${bands.heatOnTempF}-${bands.heatOffTempF}°F · Away ${bands.awayHeatOnTempF}-${bands.awayHeatOffTempF}°F · Cool ${bands.coolOffTempF}-${bands.coolOnTempF}°F",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
                         )
@@ -204,7 +204,7 @@ fun QuickControls(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         TemperatureBandRow(
-                            label = "Heat",
+                            label = "Heat while here",
                             rangeLabel = "${bands.heatOnTempF}-${bands.heatOffTempF}°F",
                             helper = "Resume at ${bands.heatOnTempF}° · pause at ${bands.heatOffTempF}°",
                             loading = bandUpdateInFlight,
@@ -212,6 +212,16 @@ fun QuickControls(
                             onMoveUp = { onTemperatureBandAction("heat", "shift", 1) },
                             onTighter = { onTemperatureBandAction("heat", "spread", -1) },
                             onWider = { onTemperatureBandAction("heat", "spread", 1) },
+                        )
+                        TemperatureBandRow(
+                            label = "Heat while away",
+                            rangeLabel = "${bands.awayHeatOnTempF}-${bands.awayHeatOffTempF}°F",
+                            helper = "Resume at ${bands.awayHeatOnTempF}° · pause at ${bands.awayHeatOffTempF}°",
+                            loading = bandUpdateInFlight,
+                            onMoveDown = { onTemperatureBandAction("away", "shift", -1) },
+                            onMoveUp = { onTemperatureBandAction("away", "shift", 1) },
+                            onTighter = { onTemperatureBandAction("away", "spread", -1) },
+                            onWider = { onTemperatureBandAction("away", "spread", 1) },
                         )
                         TemperatureBandRow(
                             label = "Cool",

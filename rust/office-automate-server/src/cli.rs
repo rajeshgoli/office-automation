@@ -37,6 +37,8 @@ pub enum Command {
     ListDevices(ConfigArgs),
     /// Revoke an enrolled device registration.
     RevokeDevice(RevokeDeviceArgs),
+    /// Publish a signed APK from this host as the app's latest artifact.
+    PublishArtifact(PublishArtifactArgs),
     /// Mark the current app artifact revoked so clients refuse it.
     RevokeArtifact(RevokeArtifactArgs),
     /// Roll latest app artifact back to a known content-addressed APK.
@@ -115,6 +117,22 @@ pub struct RevokeArtifactArgs {
     pub reason: String,
     #[arg(long)]
     pub replacement_artifact_hash: Option<String>,
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct PublishArtifactArgs {
+    #[arg(long, env = "OFFICE_AUTOMATE_CONFIG")]
+    pub config: PathBuf,
+    #[arg(long, default_value = "office-climate")]
+    pub app: String,
+    /// The signed release APK to publish.
+    #[arg(long)]
+    pub apk: PathBuf,
+    /// The APK's versionCode; the app refuses an update whose APK differs.
+    #[arg(long)]
+    pub version_code: i64,
+    #[arg(long)]
+    pub version_name: String,
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -508,6 +526,45 @@ pub async fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("device not found or already revoked: {device_id}");
             }
+            Ok(())
+        }
+        Command::PublishArtifact(args) => {
+            let config = AppConfig::load(&args.config)?;
+            let store = artifact_store(&config);
+            let published_version = store
+                .read_metadata(&args.app)
+                .await?
+                .and_then(|metadata| metadata.version_code);
+            if let Some(published) = published_version
+                && args.version_code <= published
+            {
+                anyhow::bail!(
+                    "version code {} is not above the published {published}; bump versionCode",
+                    args.version_code
+                );
+            }
+            let outcome = store
+                .store_local_file(
+                    &args.app,
+                    &args.apk,
+                    Some(args.version_code),
+                    Some(args.version_name.clone()),
+                    "local_operator",
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("publish failed: {error:?}"))?;
+            let metadata = store.read_metadata(&args.app).await?;
+            println!(
+                "artifact published: app={} version={} ({}) size={} artifact_hash={} url={}",
+                outcome.app,
+                args.version_name,
+                args.version_code,
+                outcome.size_bytes,
+                metadata
+                    .as_ref()
+                    .map_or("-", |metadata| metadata.artifact_hash.as_str()),
+                outcome.download_url
+            );
             Ok(())
         }
         Command::RevokeArtifact(args) => {

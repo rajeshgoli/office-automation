@@ -17,6 +17,7 @@ use crate::{
     automation::ErvPolicyCoordinator,
     config::{AppConfig, YoLinkConfig},
     db,
+    sensor_health::{SensorCheck, SensorReport},
     state::{StateMachine, StateTransition},
     status::Status,
 };
@@ -128,9 +129,10 @@ struct YoLinkInner {
     door_device_id: Option<String>,
     window_device_id: Option<String>,
     motion_device_id: Option<String>,
+    reports: HashMap<DeviceRole, SensorReport>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DeviceRole {
     Door,
     Window,
@@ -229,6 +231,11 @@ impl YoLinkState {
         let Some(validated) = self.validate_event(device_id, &event_data)? else {
             return Ok(None);
         };
+        self.record_report(
+            validated.role,
+            now,
+            validated.details.get("battery").and_then(Value::as_i64),
+        );
         self.record_device_event(device_id, &validated.details);
         let contact_sensors_enabled = self.contact_sensors_enabled();
         let is_contact_event = matches!(validated.role, DeviceRole::Door | DeviceRole::Window);
@@ -379,6 +386,48 @@ impl YoLinkState {
         }
     }
 
+    fn record_report(&self, role: DeviceRole, now: f64, battery: Option<i64>) {
+        let mut inner = self.inner.write().expect("yolink state lock poisoned");
+        inner.reports.entry(role).or_default().record(now, battery);
+    }
+
+    /// Door, window and motion sensors to watch: each one YoLink lists, plus
+    /// any with a recorded report (so a cloud outage still shows as silence).
+    pub fn sensor_checks(&self, stale_after_seconds: f64) -> Vec<SensorCheck> {
+        let inner = self.inner.read().expect("yolink state lock poisoned");
+        [
+            (
+                DeviceRole::Door,
+                "door",
+                "Door",
+                inner.door_device_id.is_some(),
+            ),
+            (
+                DeviceRole::Window,
+                "window",
+                "Window",
+                inner.window_device_id.is_some(),
+            ),
+            (
+                DeviceRole::Motion,
+                "motion",
+                "Motion",
+                inner.motion_device_id.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(role, sensor, label, listed)| {
+            let report = inner.reports.get(&role).copied();
+            (listed || report.is_some()).then(|| SensorCheck {
+                sensor,
+                label,
+                report: report.unwrap_or_default(),
+                stale_after_seconds,
+            })
+        })
+        .collect()
+    }
+
     fn contact_sensors_enabled(&self) -> bool {
         self.state_machine
             .read()
@@ -388,6 +437,19 @@ impl YoLinkState {
     }
 
     pub fn restore_from_database(&self, now: f64) -> Result<()> {
+        for (role, device_type) in [
+            (DeviceRole::Door, "door"),
+            (DeviceRole::Window, "window"),
+            (DeviceRole::Motion, "motion"),
+        ] {
+            if let Some(report) = db::get_latest_device_report(&self.database_path, device_type)? {
+                self.inner
+                    .write()
+                    .expect("yolink state lock poisoned")
+                    .reports
+                    .insert(role, report);
+            }
+        }
         if self.contact_sensors_enabled() {
             if let Some((state, changed_at)) =
                 db::get_latest_contact_device_state_with_timestamp(&self.database_path, "door")?
@@ -1291,6 +1353,50 @@ mod tests {
         drop(machine);
         let history = db::read_history(&db_path, 24, 10).expect("history");
         assert!(history.device_events.is_empty());
+    }
+
+    #[test]
+    fn reports_record_last_report_and_battery_for_sensor_health() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("office_climate.db");
+        migrate_database(&db_path).expect("migration");
+        let yolink = test_state(db_path.clone());
+        yolink.apply_devices(sample_devices());
+
+        yolink
+            .apply_event("motion-1", json!({"state": "alert", "battery": 1}), 1_010.0)
+            .expect("motion report");
+        // A later report without battery keeps the last known level.
+        yolink
+            .apply_event("motion-1", json!({"state": "normal"}), 1_020.0)
+            .expect("motion report");
+
+        let checks = yolink.sensor_checks(36_000.0);
+        let motion = checks
+            .iter()
+            .find(|check| check.sensor == "motion")
+            .expect("motion check");
+        assert_eq!(motion.report.last_report_at, Some(1_020.0));
+        assert_eq!(motion.report.battery, Some(1));
+        // Listed but silent sensors are still watched.
+        let door = checks
+            .iter()
+            .find(|check| check.sensor == "door")
+            .expect("door check");
+        assert_eq!(door.report.last_report_at, None);
+
+        // After a restart the reports come back from device_events.
+        let restarted = test_state(db_path);
+        restarted.restore_from_database(2_000.0).expect("restore");
+        let checks = restarted.sensor_checks(36_000.0);
+        let motion = checks
+            .iter()
+            .find(|check| check.sensor == "motion")
+            .expect("motion check after restart");
+        assert!(motion.report.last_report_at.is_some());
+        assert_eq!(motion.report.battery, Some(1));
+        assert!(motion.report.battery_low_since.is_some());
+        assert!(checks.iter().all(|check| check.sensor == "motion"));
     }
 
     #[test]

@@ -399,6 +399,7 @@ mod tests {
             hvac: crate::status::HvacStatus::default(),
             manual_override: crate::status::ManualOverrideStatus::default(),
             notifications: Vec::new(),
+            sensor_health: Vec::new(),
         };
 
         state.overlay_status(&mut status);
@@ -454,6 +455,7 @@ mod tests {
             hvac: crate::status::HvacStatus::default(),
             manual_override: crate::status::ManualOverrideStatus::default(),
             notifications: Vec::new(),
+            sensor_health: Vec::new(),
         };
 
         state.overlay_status(&mut status);

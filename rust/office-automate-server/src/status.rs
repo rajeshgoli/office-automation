@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppConfig;
+use crate::{config::AppConfig, sensor_health::SensorHealthStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Status {
@@ -18,6 +18,8 @@ pub struct Status {
     pub hvac: HvacStatus,
     pub manual_override: ManualOverrideStatus,
     pub notifications: Vec<AppNotification>,
+    #[serde(default)]
+    pub sensor_health: Vec<SensorHealthStatus>,
 }
 
 impl Status {
@@ -66,6 +68,7 @@ impl Status {
             },
             manual_override: ManualOverrideStatus::default(),
             notifications: Vec::new(),
+            sensor_health: Vec::new(),
         }
     }
 }
@@ -274,6 +277,23 @@ pub struct TemperatureBands {
     pub heat_off_temp_f: i64,
     pub cool_off_temp_f: i64,
     pub cool_on_temp_f: i64,
+    /// Heat band used while AWAY. Bands saved before the away band existed
+    /// load with the built-in defaults.
+    #[serde(default = "default_away_heat_on_temp_f")]
+    pub away_heat_on_temp_f: i64,
+    #[serde(default = "default_away_heat_off_temp_f")]
+    pub away_heat_off_temp_f: i64,
+}
+
+pub const DEFAULT_AWAY_HEAT_ON_TEMP_F: i64 = 55;
+pub const DEFAULT_AWAY_HEAT_OFF_TEMP_F: i64 = 58;
+
+fn default_away_heat_on_temp_f() -> i64 {
+    DEFAULT_AWAY_HEAT_ON_TEMP_F
+}
+
+fn default_away_heat_off_temp_f() -> i64 {
+    DEFAULT_AWAY_HEAT_OFF_TEMP_F
 }
 
 impl TemperatureBands {
@@ -283,6 +303,8 @@ impl TemperatureBands {
             heat_off_temp_f: config.thresholds.hvac_heat_off_temp_f,
             cool_off_temp_f: config.thresholds.hvac_cool_off_temp_f,
             cool_on_temp_f: config.thresholds.hvac_cool_on_temp_f,
+            away_heat_on_temp_f: config.thresholds.hvac_away_heat_on_temp_f,
+            away_heat_off_temp_f: config.thresholds.hvac_away_heat_off_temp_f,
         }
     }
 }
@@ -294,6 +316,8 @@ impl Default for TemperatureBands {
             heat_off_temp_f: 75,
             cool_off_temp_f: 78,
             cool_on_temp_f: 81,
+            away_heat_on_temp_f: DEFAULT_AWAY_HEAT_ON_TEMP_F,
+            away_heat_off_temp_f: DEFAULT_AWAY_HEAT_OFF_TEMP_F,
         }
     }
 }

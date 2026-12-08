@@ -20,7 +20,6 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, get_service, post},
 };
-use chrono::{NaiveTime, Timelike};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,7 +44,7 @@ use crate::{
     },
     automation::ErvPolicyCoordinator,
     blinds::{BlindsCommand, set_blinds},
-    config::{AppConfig, ThresholdsConfig},
+    config::AppConfig,
     db,
     erv::{ERV_MANUAL_OVERRIDE_SECONDS, ErvFanSpeed, ErvSpeedWriter, ErvState, build_erv_writer},
     hvac::{
@@ -56,6 +55,7 @@ use crate::{
     policy::{ErvPolicyState, HvacBandAction, HvacMode, get_hvac_band_action},
     presence::{MacOsPresenceReader, PresenceSnapshot},
     qingping::QingpingState,
+    sensor_health::{self, SensorCheck, SensorReport},
     state::{OccupancyState, StateMachine, StateTransition},
     status::{Status, TemperatureBands},
     yolink::{self, YoLinkState},
@@ -257,6 +257,8 @@ struct AppState {
     hvac: HvacState,
     erv_automation: ErvPolicyCoordinator,
     hvac_writer: Arc<dyn HvacModeWriter>,
+    yolink: YoLinkState,
+    started_at: f64,
 }
 
 pub fn app(config: AppConfig) -> Router {
@@ -408,6 +410,8 @@ fn build_app_state(
         hvac: hvac_state,
         erv_automation: erv_automation.clone(),
         hvac_writer,
+        yolink,
+        started_at: unix_timestamp_now(),
     };
 
     Ok((state, erv_automation))
@@ -1624,7 +1628,6 @@ async fn evaluate_and_apply_hvac_policy(state: &AppState) -> Result<()> {
     }
 
     let erv_snapshot = state.erv.snapshot();
-    let within_occupancy_hours = is_within_occupancy_hours(&state.config.thresholds);
     if !state_status.is_present
         && erv_snapshot.running
         && !hvac_snapshot.suspended
@@ -1664,21 +1667,11 @@ async fn evaluate_and_apply_hvac_policy(state: &AppState) -> Result<()> {
         },
         erv_snapshot.running,
         state.config.thresholds.hvac_min_temp_f as f64,
-        within_occupancy_hours,
-        bands.heat_off_temp_f as f64,
-        bands.heat_on_temp_f as f64,
-        bands.cool_on_temp_f as f64,
-        bands.cool_off_temp_f as f64,
+        &bands,
     );
 
-    let restore_mode = suspended_restore_mode(
-        &hvac_snapshot,
-        temp_f,
-        bands,
-        state_status.is_present,
-        erv_snapshot.running,
-        within_occupancy_hours,
-    );
+    let restore_mode =
+        suspended_restore_mode(&hvac_snapshot, temp_f, bands, state_status.is_present);
     // A suspended mode comes back with its saved setpoints, so it wins over a
     // fresh heat start from Off.
     let action = match action {
@@ -1729,12 +1722,7 @@ async fn evaluate_and_apply_hvac_policy(state: &AppState) -> Result<()> {
                     ),
                     HvacControlMode::Off => unreachable!("restore mode is never off"),
                 };
-                let reason = if state_status.is_present {
-                    "present_restore"
-                } else {
-                    "erv_stopped_occupancy_hours"
-                };
-                apply_hvac_mode_command(state, command, reason).await?;
+                apply_hvac_mode_command(state, command, "present_restore").await?;
                 state.hvac.set_suspended(false, None);
                 state.hvac.set_temp_band_mode(None);
                 broadcast_status(state);
@@ -1921,31 +1909,15 @@ fn hvac_mode_from_str(value: &str) -> Option<HvacMode> {
     }
 }
 
-fn is_within_occupancy_hours(thresholds: &ThresholdsConfig) -> bool {
-    is_within_occupancy_hours_at(thresholds, chrono::Local::now().time())
-}
-
-fn is_within_occupancy_hours_at(thresholds: &ThresholdsConfig, now: NaiveTime) -> bool {
-    let start = NaiveTime::parse_from_str(&thresholds.expected_occupancy_start, "%H:%M");
-    let end = NaiveTime::parse_from_str(&thresholds.expected_occupancy_end, "%H:%M");
-    match (start, end) {
-        (Ok(start), Ok(end)) => start <= now && now <= end,
-        _ => {
-            tracing::warn!("Invalid occupancy hours config, defaulting to 7AM-10PM");
-            (7..22).contains(&now.hour())
-        }
-    }
-}
-
 fn suspended_restore_mode(
     snapshot: &HvacRuntimeSnapshot,
     temp_f: Option<f64>,
     bands: TemperatureBands,
     is_present: bool,
-    erv_running: bool,
-    within_occupancy_hours: bool,
 ) -> Option<HvacControlMode> {
-    if !snapshot.suspended || (!is_present && (erv_running || !within_occupancy_hours)) {
+    // A mode suspended for the ERV or an interlock comes back only for an
+    // occupant. While AWAY the away heat band decides on its own.
+    if !snapshot.suspended || !is_present {
         return None;
     }
 
@@ -2031,25 +2003,52 @@ async fn hvac_temperature_bands(State(state): State<AppState>) -> Json<Value> {
     temperature_bands_response(active_temperature_bands(&state), &state)
 }
 
-#[derive(Debug, Deserialize)]
-struct TemperatureBandsPayload {
-    temperature_bands: Option<TemperatureBands>,
+#[derive(Debug, Default, Deserialize)]
+struct TemperatureBandsUpdate {
     heat_on_temp_f: Option<i64>,
     heat_off_temp_f: Option<i64>,
     cool_off_temp_f: Option<i64>,
     cool_on_temp_f: Option<i64>,
+    away_heat_on_temp_f: Option<i64>,
+    away_heat_off_temp_f: Option<i64>,
+}
+
+impl TemperatureBandsUpdate {
+    /// Fields the client leaves out keep their current value, so an older
+    /// client that only knows the present bands never resets the away band.
+    fn apply_to(&self, current: TemperatureBands) -> TemperatureBands {
+        TemperatureBands {
+            heat_on_temp_f: self.heat_on_temp_f.unwrap_or(current.heat_on_temp_f),
+            heat_off_temp_f: self.heat_off_temp_f.unwrap_or(current.heat_off_temp_f),
+            cool_off_temp_f: self.cool_off_temp_f.unwrap_or(current.cool_off_temp_f),
+            cool_on_temp_f: self.cool_on_temp_f.unwrap_or(current.cool_on_temp_f),
+            away_heat_on_temp_f: self
+                .away_heat_on_temp_f
+                .unwrap_or(current.away_heat_on_temp_f),
+            away_heat_off_temp_f: self
+                .away_heat_off_temp_f
+                .unwrap_or(current.away_heat_off_temp_f),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TemperatureBandsPayload {
+    temperature_bands: Option<TemperatureBandsUpdate>,
+    #[serde(flatten)]
+    flat: TemperatureBandsUpdate,
 }
 
 async fn update_hvac_temperature_bands(
     State(state): State<AppState>,
     Json(payload): Json<TemperatureBandsPayload>,
 ) -> Response {
-    let bands = payload.temperature_bands.unwrap_or(TemperatureBands {
-        heat_on_temp_f: payload.heat_on_temp_f.unwrap_or_default(),
-        heat_off_temp_f: payload.heat_off_temp_f.unwrap_or_default(),
-        cool_off_temp_f: payload.cool_off_temp_f.unwrap_or_default(),
-        cool_on_temp_f: payload.cool_on_temp_f.unwrap_or_default(),
-    });
+    let current = active_temperature_bands(&state);
+    let bands = payload
+        .temperature_bands
+        .as_ref()
+        .unwrap_or(&payload.flat)
+        .apply_to(current);
 
     if let Err(error) = validate_temperature_bands(bands) {
         return (
@@ -2150,7 +2149,42 @@ fn status_for_state(state: &AppState) -> Status {
     state.qingping.overlay_status(&mut status);
     state.erv.overlay_status(&mut status);
     state.hvac.overlay_status(&mut status);
+    apply_sensor_health(state, &mut status, now);
     status
+}
+
+/// A Qingping reporting every `report_interval` seconds is stale after this.
+const MIN_AIR_QUALITY_STALE_SECONDS: f64 = 30.0 * 60.0;
+
+fn apply_sensor_health(state: &AppState, status: &mut Status, now: f64) {
+    let room_mode = &state.config.room_mode;
+    let yolink_stale_seconds = state.config.thresholds.sensor_stale_hours as f64 * 3_600.0;
+    let mut checks: Vec<_> = state
+        .yolink
+        .sensor_checks(yolink_stale_seconds)
+        .into_iter()
+        .filter(|check| room_mode.contact_sensors_enabled || check.sensor == "motion")
+        .collect();
+    if room_mode.air_quality_sensors_enabled {
+        let last_report_at = state
+            .qingping
+            .latest()
+            .and_then(|reading| db::local_timestamp_to_unix_seconds(&reading.timestamp));
+        checks.push(SensorCheck {
+            sensor: "air_quality",
+            label: "Air quality",
+            report: SensorReport {
+                last_report_at,
+                ..SensorReport::default()
+            },
+            stale_after_seconds: (state.config.qingping.report_interval as f64 * 10.0)
+                .max(MIN_AIR_QUALITY_STALE_SECONDS),
+        });
+    }
+
+    let (sensor_health, notifications) = sensor_health::evaluate(&checks, state.started_at, now);
+    status.sensor_health = sensor_health;
+    status.notifications.extend(notifications);
 }
 
 fn schedule_timer_transition_policy_evaluation(
@@ -2201,6 +2235,15 @@ fn validate_temperature_bands(bands: TemperatureBands) -> Result<(), &'static st
     }
     if bands.cool_off_temp_f >= bands.cool_on_temp_f {
         return Err("cool_off_temp_f must be below cool_on_temp_f");
+    }
+    if !(45..=85).contains(&bands.away_heat_on_temp_f) {
+        return Err("away_heat_on_temp_f must be between 45 and 85");
+    }
+    if !(46..=90).contains(&bands.away_heat_off_temp_f) {
+        return Err("away_heat_off_temp_f must be between 46 and 90");
+    }
+    if bands.away_heat_on_temp_f >= bands.away_heat_off_temp_f {
+        return Err("away_heat_on_temp_f must be below away_heat_off_temp_f");
     }
     Ok(())
 }
@@ -3278,17 +3321,6 @@ mod tests {
         config
     }
 
-    fn set_occupancy_window_excluding_now(config: &mut AppConfig) {
-        let current_hour = chrono::Timelike::hour(&chrono::Local::now());
-        let (start, end) = if current_hour < 22 {
-            ("23:00", "23:30")
-        } else {
-            ("00:00", "01:00")
-        };
-        config.thresholds.expected_occupancy_start = start.to_string();
-        config.thresholds.expected_occupancy_end = end.to_string();
-    }
-
     fn qingping_with_co2(co2_ppm: i64) -> QingpingState {
         let qingping = QingpingState::default();
         qingping.apply_reading(qingping_reading(co2_ppm));
@@ -3387,6 +3419,15 @@ mod tests {
                 .expect("object")
                 .clone(),
         }
+    }
+
+    /// Open and close the door while AWAY a moment ago, so Mac activity that
+    /// follows counts as an arrival.
+    fn arrive_through_door(state_machine: &Arc<RwLock<StateMachine>>) {
+        let now = unix_timestamp_now();
+        let mut machine = state_machine.write().expect("state machine lock poisoned");
+        machine.update_door(true, now - 10.0);
+        machine.update_door(false, now - 5.0);
     }
 
     fn app_with_erv_writer(
@@ -4116,6 +4157,62 @@ mod tests {
         assert_eq!(value["sensors"]["door_open"], true);
         assert_eq!(value["sensors"]["window_open"], false);
         assert_eq!(value["sensors"]["motion_detected"], true);
+    }
+
+    #[tokio::test]
+    async fn hvac_temperature_band_update_without_away_fields_keeps_away_band() {
+        let config = test_config();
+        let post = |payload: Value| {
+            app(config.clone()).oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/hvac/temperature-bands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("request"),
+            )
+        };
+
+        let response = post(json!({
+            "temperature_bands": {
+                "heat_on_temp_f": 67,
+                "heat_off_temp_f": 69,
+                "cool_off_temp_f": 77,
+                "cool_on_temp_f": 80,
+                "away_heat_on_temp_f": 52,
+                "away_heat_off_temp_f": 56,
+            }
+        }))
+        .await
+        .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // An older client sends only the present bands.
+        let response = post(json!({
+            "temperature_bands": {
+                "heat_on_temp_f": 66,
+                "heat_off_temp_f": 69,
+                "cool_off_temp_f": 77,
+                "cool_on_temp_f": 80,
+            }
+        }))
+        .await
+        .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let value: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(value["temperature_bands"]["heat_on_temp_f"], 66);
+        assert_eq!(value["temperature_bands"]["away_heat_on_temp_f"], 52);
+        assert_eq!(value["temperature_bands"]["away_heat_off_temp_f"], 56);
+
+        let response = post(json!({
+            "temperature_bands": {"away_heat_on_temp_f": 58, "away_heat_off_temp_f": 58}
+        }))
+        .await
+        .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -4918,7 +5015,24 @@ mod tests {
 
     #[tokio::test]
     async fn occupancy_route_preserves_external_reporter_contract() {
-        let service = app(test_config());
+        let config = test_config();
+        let state_machine = Arc::new(RwLock::new(StateMachine::from_thresholds(
+            &config.thresholds,
+            unix_timestamp_now(),
+        )));
+        arrive_through_door(&state_machine);
+        let yolink = YoLinkState::new(state_machine.clone(), config.runtime.database_path.clone());
+        let service = try_app_with_erv_writer(
+            config.clone(),
+            QingpingState::default(),
+            state_machine,
+            yolink,
+            ErvState::new(config.runtime.database_path.clone()),
+            HvacState::default(),
+            Arc::new(FakeErvWriter::default()),
+            Arc::new(FakeHvacWriter::default()),
+        )
+        .expect("app");
         let last_active_timestamp = unix_timestamp_now();
         let response = service
             .clone()
@@ -5065,6 +5179,7 @@ mod tests {
             &config.thresholds,
             unix_timestamp_now(),
         )));
+        arrive_through_door(&state_machine);
         let yolink = YoLinkState::new(state_machine.clone(), config.runtime.database_path.clone());
         let (state, _) = build_app_state(
             config.clone(),
@@ -6477,14 +6592,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automated_hvac_policy_skips_away_heat_band_start_outside_occupancy_hours() {
-        let mut config = configured_hvac_config(true);
-        set_occupancy_window_excluding_now(&mut config);
+    async fn automated_hvac_policy_holds_heat_off_while_away_above_away_band() {
+        let config = configured_hvac_config(true);
         let writer = Arc::new(FakeHvacWriter::new(
             vec![Ok(hvac_status(HvacControlMode::Off, 22.0))],
             vec![Ok(hvac_status(HvacControlMode::Heat, 22.0))],
         ));
-        let qingping = qingping_with_temp(fahrenheit_to_celsius(70.0));
+        // Well below the present heat band, above the away band.
+        let qingping = qingping_with_temp(fahrenheit_to_celsius(62.0));
         let state_machine = Arc::new(RwLock::new(StateMachine::from_thresholds(
             &config.thresholds,
             unix_timestamp_now(),
@@ -6508,10 +6623,48 @@ mod tests {
 
         evaluate_and_apply_hvac_policy(&state)
             .await
-            .expect("HVAC policy respects occupancy hours");
+            .expect("HVAC policy holds the away band");
 
         assert_eq!(writer.smoke_calls(), 0);
         assert!(writer.write_modes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn automated_hvac_policy_starts_heat_while_away_at_away_band() {
+        let config = configured_hvac_config(true);
+        let writer = Arc::new(FakeHvacWriter::new(
+            vec![Ok(hvac_status(HvacControlMode::Off, 22.0))],
+            vec![Ok(hvac_status(HvacControlMode::Heat, 22.0))],
+        ));
+        let qingping = qingping_with_temp(fahrenheit_to_celsius(55.0));
+        let state_machine = Arc::new(RwLock::new(StateMachine::from_thresholds(
+            &config.thresholds,
+            unix_timestamp_now(),
+        )));
+        let yolink = YoLinkState::new(state_machine.clone(), config.runtime.database_path.clone());
+        let erv_state = ErvState::new(config.runtime.database_path.clone());
+        let hvac_state = HvacState::new(config.runtime.database_path.clone());
+        hvac_state.record_status(hvac_status(HvacControlMode::Off, 22.0));
+        let (_service, state) = try_app_with_erv_writer_and_coordinator(
+            config,
+            qingping,
+            state_machine,
+            yolink,
+            erv_state,
+            hvac_state,
+            Arc::new(FakeErvWriter::default()),
+            writer.clone(),
+        )
+        .expect("app");
+
+        evaluate_and_apply_hvac_policy(&state)
+            .await
+            .expect("HVAC policy heats at the away band");
+
+        assert_eq!(
+            writer.write_modes(),
+            vec![(HvacControlMode::Heat, Some(22.0))]
+        );
     }
 
     #[tokio::test]
