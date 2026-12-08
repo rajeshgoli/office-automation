@@ -388,11 +388,7 @@ impl YoLinkState {
 
     fn record_report(&self, role: DeviceRole, now: f64, battery: Option<i64>) {
         let mut inner = self.inner.write().expect("yolink state lock poisoned");
-        let report = inner.reports.entry(role).or_default();
-        report.last_report_at = Some(now);
-        if battery.is_some() {
-            report.battery = battery;
-        }
+        inner.reports.entry(role).or_default().record(now, battery);
     }
 
     /// Door, window and motion sensors to watch: each one YoLink lists, plus
@@ -446,20 +442,12 @@ impl YoLinkState {
             (DeviceRole::Window, "window"),
             (DeviceRole::Motion, "motion"),
         ] {
-            if let Some((last_report_at, battery)) =
-                db::get_latest_device_report(&self.database_path, device_type)?
-            {
+            if let Some(report) = db::get_latest_device_report(&self.database_path, device_type)? {
                 self.inner
                     .write()
                     .expect("yolink state lock poisoned")
                     .reports
-                    .insert(
-                        role,
-                        SensorReport {
-                            last_report_at,
-                            battery,
-                        },
-                    );
+                    .insert(role, report);
             }
         }
         if self.contact_sensors_enabled() {
@@ -1407,6 +1395,7 @@ mod tests {
             .expect("motion check after restart");
         assert!(motion.report.last_report_at.is_some());
         assert_eq!(motion.report.battery, Some(1));
+        assert!(motion.report.battery_low_since.is_some());
         assert!(checks.iter().all(|check| check.sensor == "motion"));
     }
 

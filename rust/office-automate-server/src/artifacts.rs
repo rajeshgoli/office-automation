@@ -344,12 +344,84 @@ impl ArtifactStore {
             ));
         }
 
-        let signing_cert_sha256 = self
-            .verify_upload(app, &temp_path)
-            .await
-            .map_err(|error| ArtifactError::BadRequest(error.to_string()))?
-            .unwrap_or_default();
         let sha256 = format!("{:x}", sha256.finalize());
+        self.commit_artifact(
+            app,
+            &temp_path,
+            sha256,
+            size_bytes,
+            version_code,
+            version_name,
+            user_email,
+        )
+        .await
+    }
+
+    /// Publish an APK from a local file, as the upload endpoint does, for an
+    /// operator on this host. The same signing and revocation checks apply.
+    pub async fn store_local_file(
+        &self,
+        app: &str,
+        source: &Path,
+        version_code: Option<i64>,
+        version_name: Option<String>,
+        published_by: &str,
+    ) -> Result<UploadOutcome, ArtifactError> {
+        if !is_valid_app_name(app) {
+            return Err(ArtifactError::BadRequest("Invalid app name".to_string()));
+        }
+        let bytes = fs::read(source).await.map_err(|error| {
+            ArtifactError::BadRequest(format!("cannot read {}: {error}", source.display()))
+        })?;
+        let size_bytes = bytes.len() as u64;
+        if size_bytes > self.inner.max_size_bytes {
+            return Err(ArtifactError::PayloadTooLarge);
+        }
+
+        let app_dir = self.app_dir(app);
+        fs::create_dir_all(&app_dir)
+            .await
+            .map_err(|error| ArtifactError::Internal(anyhow!(error).context("create app dir")))?;
+        let temp_path = unique_temp_path(&app_dir, ".tmp-artifact-", ".apk");
+        if let Err(error) = fs::write(&temp_path, &bytes).await {
+            remove_file_if_exists(&temp_path).await;
+            return Err(ArtifactError::Internal(
+                anyhow!(error).context("write artifact"),
+            ));
+        }
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        self.commit_artifact(
+            app,
+            &temp_path,
+            sha256,
+            size_bytes,
+            version_code,
+            version_name,
+            published_by,
+        )
+        .await
+    }
+
+    /// Verify a fully written temp APK and make it the app's latest artifact.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_artifact(
+        &self,
+        app: &str,
+        temp_path: &Path,
+        sha256: String,
+        size_bytes: u64,
+        version_code: Option<i64>,
+        version_name: Option<String>,
+        user_email: &str,
+    ) -> Result<UploadOutcome, ArtifactError> {
+        let temp_path = temp_path.to_path_buf();
+        let signing_cert_sha256 = match self.verify_upload(app, &temp_path).await {
+            Ok(signing_cert_sha256) => signing_cert_sha256.unwrap_or_default(),
+            Err(error) => {
+                remove_file_if_exists(&temp_path).await;
+                return Err(ArtifactError::BadRequest(error.to_string()));
+            }
+        };
         let artifact_hash = sha256[..8].to_string();
         let artifact_revoked = match self.is_artifact_revoked(app, &artifact_hash).await {
             Ok(revoked) => revoked,
@@ -879,6 +951,60 @@ mod tests {
             parse_apksigner_sha256_digest(output).expect("digest"),
             "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
         );
+    }
+
+    #[tokio::test]
+    async fn store_local_file_publishes_latest_and_hashed_artifact() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = ArtifactStore::new(
+            temp_dir.path().join("apps"),
+            temp_dir.path().join("legacy.apk"),
+        );
+        let source = temp_dir.path().join("app-release.apk");
+        fs::write(&source, b"apk bytes").await.expect("write apk");
+
+        let outcome = store
+            .store_local_file(
+                "office-climate",
+                &source,
+                Some(6),
+                Some("1.5".to_string()),
+                "local_operator",
+            )
+            .await
+            .expect("publish");
+        assert_eq!(outcome.download_url, "/apps/office-climate/latest.apk");
+        assert_eq!(outcome.size_bytes, 9);
+
+        let metadata = store
+            .read_metadata("office-climate")
+            .await
+            .expect("metadata")
+            .expect("published");
+        assert_eq!(metadata.version_code, Some(6));
+        assert_eq!(metadata.version_name.as_deref(), Some("1.5"));
+        assert_eq!(metadata.uploaded_by, "local_operator");
+        assert_eq!(
+            metadata.sha256,
+            format!("{:x}", Sha256::digest(b"apk bytes"))
+        );
+        let latest = fs::read(store.latest_path("office-climate"))
+            .await
+            .expect("latest");
+        assert_eq!(latest, b"apk bytes");
+        assert!(
+            store
+                .hashed_path("office-climate", &metadata.artifact_hash)
+                .exists()
+        );
+        // The source APK is left in place.
+        assert!(source.exists());
+
+        let error = store
+            .store_local_file("../escape", &source, None, None, "local_operator")
+            .await
+            .expect_err("invalid app name");
+        assert!(matches!(error, ArtifactError::BadRequest(_)));
     }
 
     #[tokio::test]

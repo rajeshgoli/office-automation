@@ -2055,11 +2055,12 @@ pub fn get_latest_contact_device_state(
 
 /// The time and battery level of the latest report from a device type, for
 /// sensor health across restarts. Battery comes from the latest report that
-/// carried one.
+/// carried one; `battery_low_since` is when the current run of low-battery
+/// reports began, if the battery is low now.
 pub fn get_latest_device_report(
     database_path: &Path,
     device_type: &str,
-) -> Result<Option<(Option<f64>, Option<i64>)>> {
+) -> Result<Option<crate::sensor_health::SensorReport>> {
     let connection = Connection::open(database_path)
         .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
     let timestamp = connection
@@ -2087,7 +2088,33 @@ pub fn get_latest_device_report(
         )
         .optional()
         .with_context(|| format!("failed to read latest {device_type} battery"))?;
-    Ok(Some((timestamp_to_unix_seconds(&timestamp), battery)))
+    let low_level = crate::sensor_health::LOW_BATTERY_LEVEL;
+    let battery_low_since = match battery {
+        Some(level) if level <= low_level => connection
+            .query_row(
+                r#"
+                SELECT MIN(timestamp)
+                FROM device_events
+                WHERE device_type = ?1
+                  AND CAST(json_extract(details, '$.battery') AS INTEGER) <= ?2
+                  AND id > COALESCE((
+                      SELECT MAX(id) FROM device_events
+                      WHERE device_type = ?1
+                        AND CAST(json_extract(details, '$.battery') AS INTEGER) > ?2
+                  ), 0)
+                "#,
+                params![device_type, low_level],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .with_context(|| format!("failed to read {device_type} low-battery start"))?
+            .and_then(|timestamp| timestamp_to_unix_seconds(&timestamp)),
+        _ => None,
+    };
+    Ok(Some(crate::sensor_health::SensorReport {
+        last_report_at: timestamp_to_unix_seconds(&timestamp),
+        battery,
+        battery_low_since,
+    }))
 }
 
 pub fn get_latest_contact_device_state_with_timestamp(

@@ -18,6 +18,24 @@ pub struct SensorReport {
     pub last_report_at: Option<f64>,
     /// Battery level (0-4) from the last report that carried one.
     pub battery: Option<i64>,
+    /// Unix seconds when the battery was first reported low in the current
+    /// low stretch; a report above the low level ends the stretch.
+    pub battery_low_since: Option<f64>,
+}
+
+impl SensorReport {
+    /// Record a report at `now`, with its battery level if it carried one.
+    pub fn record(&mut self, now: f64, battery: Option<i64>) {
+        self.last_report_at = Some(now);
+        if let Some(battery) = battery {
+            self.battery = Some(battery);
+            if battery <= LOW_BATTERY_LEVEL {
+                self.battery_low_since.get_or_insert(now);
+            } else {
+                self.battery_low_since = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,7 +85,7 @@ pub fn evaluate(
             notifications.push(battery_notification(
                 check,
                 report.battery.expect("battery checked"),
-                now,
+                report.battery_low_since.unwrap_or(now),
             ));
         }
 
@@ -120,10 +138,14 @@ fn stale_notification(check: &SensorCheck, silent_seconds: f64) -> AppNotificati
     }
 }
 
-fn battery_notification(check: &SensorCheck, battery: i64, now: f64) -> AppNotification {
+fn battery_notification(check: &SensorCheck, battery: i64, low_since: f64) -> AppNotification {
     AppNotification {
-        // Keyed on the level, so a further drop shows again after dismissal.
-        id: format!("sensor_battery_low:{}:{battery}", check.sensor),
+        // Keyed on the low stretch and the level, so a further drop, or the
+        // next stretch after a battery swap, shows again after dismissal.
+        id: format!(
+            "sensor_battery_low:{}:{}:{battery}",
+            check.sensor, low_since as i64
+        ),
         notification_type: "sensor_battery_low".to_string(),
         severity: if battery == 0 { "critical" } else { "warning" }.to_string(),
         title: format!("{} sensor battery low", check.label),
@@ -131,7 +153,7 @@ fn battery_notification(check: &SensorCheck, battery: i64, now: f64) -> AppNotif
             "The {} sensor reports battery {battery}/4. Replace it soon: when it runs out the sensor goes silent.",
             check.label.to_ascii_lowercase()
         ),
-        created_at: local_timestamp(now),
+        created_at: local_timestamp(low_since),
         active: true,
         runbook_path: None,
     }
@@ -168,6 +190,9 @@ mod tests {
             report: SensorReport {
                 last_report_at,
                 battery,
+                battery_low_since: battery
+                    .filter(|battery| *battery <= LOW_BATTERY_LEVEL)
+                    .and(last_report_at),
             },
             stale_after_seconds: 10.0 * HOUR,
         }
@@ -207,6 +232,19 @@ mod tests {
     }
 
     #[test]
+    fn low_battery_stretch_restarts_after_a_battery_swap() {
+        let mut report = SensorReport::default();
+        report.record(1_000.0, Some(1));
+        report.record(2_000.0, Some(1));
+        report.record(2_500.0, None);
+        assert_eq!(report.battery_low_since, Some(1_000.0));
+        report.record(3_000.0, Some(4));
+        assert_eq!(report.battery_low_since, None);
+        report.record(9_000.0, Some(1));
+        assert_eq!(report.battery_low_since, Some(9_000.0));
+    }
+
+    #[test]
     fn low_battery_warns_and_zero_is_critical() {
         let now = 1_800_000_000.0;
         let (_, notifications) = evaluate(
@@ -219,9 +257,15 @@ mod tests {
             now,
         );
         assert_eq!(notifications.len(), 2);
-        assert_eq!(notifications[0].id, "sensor_battery_low:motion:1");
+        assert_eq!(
+            notifications[0].id,
+            format!("sensor_battery_low:motion:{}:1", (now - HOUR) as i64)
+        );
         assert_eq!(notifications[0].severity, "warning");
-        assert_eq!(notifications[1].id, "sensor_battery_low:door:0");
+        assert_eq!(
+            notifications[1].id,
+            format!("sensor_battery_low:door:{}:0", (now - HOUR) as i64)
+        );
         assert_eq!(notifications[1].severity, "critical");
     }
 

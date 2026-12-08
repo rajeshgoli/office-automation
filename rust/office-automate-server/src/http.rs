@@ -2175,7 +2175,7 @@ fn apply_sensor_health(state: &AppState, status: &mut Status, now: f64) {
             label: "Air quality",
             report: SensorReport {
                 last_report_at,
-                battery: None,
+                ..SensorReport::default()
             },
             stale_after_seconds: (state.config.qingping.report_interval as f64 * 10.0)
                 .max(MIN_AIR_QUALITY_STALE_SECONDS),
