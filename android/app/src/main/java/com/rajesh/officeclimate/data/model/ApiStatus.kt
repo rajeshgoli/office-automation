@@ -73,6 +73,8 @@ data class TemperatureBands(
     @SerialName("heat_off_temp_f") val heatOffTempF: Int = 75,
     @SerialName("cool_off_temp_f") val coolOffTempF: Int = 78,
     @SerialName("cool_on_temp_f") val coolOnTempF: Int = 81,
+    @SerialName("away_heat_on_temp_f") val awayHeatOnTempF: Int = 55,
+    @SerialName("away_heat_off_temp_f") val awayHeatOffTempF: Int = 58,
 )
 
 @Serializable

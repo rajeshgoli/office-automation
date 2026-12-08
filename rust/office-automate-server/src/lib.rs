@@ -17,6 +17,7 @@ pub mod mqtt;
 pub mod policy;
 pub mod presence;
 pub mod qingping;
+pub mod sensor_health;
 pub mod smart_life;
 pub mod state;
 pub mod status;

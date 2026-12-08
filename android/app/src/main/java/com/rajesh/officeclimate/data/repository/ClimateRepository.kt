@@ -187,6 +187,8 @@ class ClimateRepository(
                 put("heat_off_temp_f", bands.heatOffTempF)
                 put("cool_off_temp_f", bands.coolOffTempF)
                 put("cool_on_temp_f", bands.coolOnTempF)
+                put("away_heat_on_temp_f", bands.awayHeatOnTempF)
+                put("away_heat_off_temp_f", bands.awayHeatOffTempF)
             })
         }
         val response = apiService.setTemperatureBands(body)

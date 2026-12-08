@@ -2053,6 +2053,43 @@ pub fn get_latest_contact_device_state(
     )
 }
 
+/// The time and battery level of the latest report from a device type, for
+/// sensor health across restarts. Battery comes from the latest report that
+/// carried one.
+pub fn get_latest_device_report(
+    database_path: &Path,
+    device_type: &str,
+) -> Result<Option<(Option<f64>, Option<i64>)>> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    let timestamp = connection
+        .query_row(
+            "SELECT timestamp FROM device_events WHERE device_type = ? ORDER BY id DESC LIMIT 1",
+            params![device_type],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .with_context(|| format!("failed to read latest {device_type} report"))?;
+    let Some(timestamp) = timestamp else {
+        return Ok(None);
+    };
+    let battery = connection
+        .query_row(
+            r#"
+            SELECT CAST(json_extract(details, '$.battery') AS INTEGER)
+            FROM device_events
+            WHERE device_type = ? AND json_extract(details, '$.battery') IS NOT NULL
+            ORDER BY id DESC
+            LIMIT 1
+            "#,
+            params![device_type],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .with_context(|| format!("failed to read latest {device_type} battery"))?;
+    Ok(Some((timestamp_to_unix_seconds(&timestamp), battery)))
+}
+
 pub fn get_latest_contact_device_state_with_timestamp(
     database_path: &Path,
     device_type: &str,
@@ -2097,6 +2134,11 @@ fn parse_timestamp(value: &str) -> Option<NaiveDateTime> {
                 .ok()
                 .map(|timestamp| timestamp.with_timezone(&Local).naive_local())
         })
+}
+
+/// Unix seconds for a local timestamp as the server writes them.
+pub fn local_timestamp_to_unix_seconds(value: &str) -> Option<f64> {
+    timestamp_to_unix_seconds(value)
 }
 
 fn timestamp_to_unix_seconds(value: &str) -> Option<f64> {

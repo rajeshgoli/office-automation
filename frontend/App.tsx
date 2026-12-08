@@ -12,7 +12,7 @@ import {
 import { STATUS_CONFIG } from './constants';
 import VitalTile from './components/VitalTile';
 import CO2Chart from './components/CO2Chart';
-import { fetchStatus, ApiStatus, toFahrenheit, StatusWebSocket, setERVSpeed, setHVACMode, setPresence, setHVACTemperatureBands, setBlindsCommand, ERVSpeed as ApiERVSpeed, HVACMode, HVACTemperatureBands, BlindsCommand, logout, checkTrustedNetwork } from './api';
+import { fetchStatus, ApiStatus, toFahrenheit, StatusWebSocket, setERVSpeed, setHVACMode, setPresence, setHVACTemperatureBands, setBlindsCommand, ERVSpeed as ApiERVSpeed, HVACMode, HVACTemperatureBands, AppNotification, BlindsCommand, logout, checkTrustedNetwork } from './api';
 import Login from './Login';
 import HistoricalCharts from './HistoricalCharts';
 import OfficeReplay from './OfficeReplay';
@@ -42,6 +42,16 @@ const FALLBACK_TEMPERATURE_BANDS: HVACTemperatureBands = {
   heat_off_temp_f: 75,
   cool_off_temp_f: 78,
   cool_on_temp_f: 81,
+  away_heat_on_temp_f: 55,
+  away_heat_off_temp_f: 58,
+};
+
+type TemperatureBandKind = 'heat' | 'cool' | 'away';
+
+const TEMPERATURE_BAND_KEYS: Record<TemperatureBandKind, [keyof HVACTemperatureBands, keyof HVACTemperatureBands]> = {
+  heat: ['heat_on_temp_f', 'heat_off_temp_f'],
+  cool: ['cool_off_temp_f', 'cool_on_temp_f'],
+  away: ['away_heat_on_temp_f', 'away_heat_off_temp_f'],
 };
 
 const TEMPERATURE_BAND_LIMITS: Record<keyof HVACTemperatureBands, { min: number; max: number }> = {
@@ -49,6 +59,8 @@ const TEMPERATURE_BAND_LIMITS: Record<keyof HVACTemperatureBands, { min: number;
   heat_off_temp_f: { min: 46, max: 90 },
   cool_off_temp_f: { min: 55, max: 95 },
   cool_on_temp_f: { min: 56, max: 100 },
+  away_heat_on_temp_f: { min: 45, max: 85 },
+  away_heat_off_temp_f: { min: 46, max: 90 },
 };
 
 // Map API ERV speed to display speed
@@ -116,6 +128,7 @@ const App: React.FC = () => {
   const [apiConnected, setApiConnected] = useState(false);
   const [temperatureBands, setTemperatureBands] = useState<HVACTemperatureBands>(FALLBACK_TEMPERATURE_BANDS);
   const [temperatureBandDefaults, setTemperatureBandDefaults] = useState<HVACTemperatureBands | null>(null);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [manualOverride, setManualOverride] = useState<{
     erv: boolean;
     erv_speed: string | null;
@@ -206,6 +219,7 @@ const App: React.FC = () => {
           if (status.hvac?.temperature_band_defaults) {
             setTemperatureBandDefaults(status.hvac.temperature_band_defaults);
           }
+          setNotifications((status.notifications ?? []).filter(n => n.active));
           setState(prev => {
             // Only log events after initial load (avoid spurious "Arrived" on page load)
             if (!initialLoadRef.current) {
@@ -283,6 +297,7 @@ const App: React.FC = () => {
       if (status.hvac?.temperature_band_defaults) {
         setTemperatureBandDefaults(status.hvac.temperature_band_defaults);
       }
+      setNotifications((status.notifications ?? []).filter(n => n.active));
       setState(prev => {
         // Only log real changes (compare against last known occupancy, not stale state)
         if (lastOccupancyRef.current !== null && lastOccupancyRef.current !== newState.occupancy) {
@@ -410,11 +425,10 @@ const App: React.FC = () => {
     return Math.max(limit.min, Math.min(limit.max, value));
   }, []);
 
-  const updateTemperatureBand = useCallback((band: 'heat' | 'cool', action: 'shift' | 'spread', delta: number) => {
+  const updateTemperatureBand = useCallback((band: TemperatureBandKind, action: 'shift' | 'spread', delta: number) => {
     const previousBands = temperatureBands;
     const nextBands: HVACTemperatureBands = { ...temperatureBands };
-    const lowerKey: keyof HVACTemperatureBands = band === 'heat' ? 'heat_on_temp_f' : 'cool_off_temp_f';
-    const upperKey: keyof HVACTemperatureBands = band === 'heat' ? 'heat_off_temp_f' : 'cool_on_temp_f';
+    const [lowerKey, upperKey] = TEMPERATURE_BAND_KEYS[band];
 
     if (action === 'shift') {
       nextBands[lowerKey] += delta;
@@ -446,7 +460,7 @@ const App: React.FC = () => {
         }
         addEvent(
           'hvac',
-          `Bands: heat ${result.temperature_bands.heat_on_temp_f}-${result.temperature_bands.heat_off_temp_f}°F, cool ${result.temperature_bands.cool_off_temp_f}-${result.temperature_bands.cool_on_temp_f}°F`
+          `Bands: heat ${result.temperature_bands.heat_on_temp_f}-${result.temperature_bands.heat_off_temp_f}°F, away ${result.temperature_bands.away_heat_on_temp_f}-${result.temperature_bands.away_heat_off_temp_f}°F, cool ${result.temperature_bands.cool_off_temp_f}-${result.temperature_bands.cool_on_temp_f}°F`
         );
       }
     }).catch((e) => {
@@ -573,6 +587,24 @@ const App: React.FC = () => {
           </div>
         </div>
       </header>
+
+      {notifications.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {notifications.map(notification => (
+            <div
+              key={notification.id}
+              className={`rounded-2xl border p-4 ${notification.severity === 'critical'
+                ? 'border-rose-500/50 bg-rose-950/40'
+                : notification.severity === 'warning'
+                  ? 'border-amber-400/40 bg-amber-950/30'
+                  : 'border-zinc-700 bg-zinc-900/50'}`}
+            >
+              <div className="text-sm font-black uppercase tracking-wider text-zinc-100">{notification.title}</div>
+              <div className="text-sm text-zinc-300 mt-1">{notification.message}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Hero Section */}
       <section
@@ -836,7 +868,7 @@ const App: React.FC = () => {
             <summary className="cursor-pointer rounded-2xl border border-zinc-800/70 bg-black/20 p-4 text-sm font-black uppercase tracking-wider text-zinc-200 flex items-center justify-between gap-3">
               <span>Hysteresis Bands</span>
               <span className="text-xs font-bold normal-case tracking-normal text-zinc-500">
-                Heat {temperatureBands.heat_on_temp_f}-{temperatureBands.heat_off_temp_f}°F · Cool {temperatureBands.cool_off_temp_f}-{temperatureBands.cool_on_temp_f}°F
+                Heat {temperatureBands.heat_on_temp_f}-{temperatureBands.heat_off_temp_f}°F · Away {temperatureBands.away_heat_on_temp_f}-{temperatureBands.away_heat_off_temp_f}°F · Cool {temperatureBands.cool_off_temp_f}-{temperatureBands.cool_on_temp_f}°F
               </span>
             </summary>
 
@@ -860,7 +892,7 @@ const App: React.FC = () => {
               <div className="grid grid-cols-1 gap-3">
                 <div className="grid grid-cols-1 lg:grid-cols-[minmax(180px,1fr)_minmax(0,1.5fr)] gap-4 rounded-2xl border border-rose-400/20 bg-zinc-900/30 p-4">
                   <div>
-                    <div className="text-sm font-black uppercase tracking-wider text-zinc-200">Heat</div>
+                    <div className="text-sm font-black uppercase tracking-wider text-zinc-200">Heat While Here</div>
                     <div className="text-3xl font-black tracking-tighter text-zinc-100 mt-1">
                       {temperatureBands.heat_on_temp_f}-{temperatureBands.heat_off_temp_f}°F
                     </div>
@@ -881,6 +913,34 @@ const App: React.FC = () => {
                       <div className="grid grid-cols-2 gap-2">
                         <button onClick={() => updateTemperatureBand('heat', 'spread', -1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">Tighter</button>
                         <button onClick={() => updateTemperatureBand('heat', 'spread', 1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">Wider</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(180px,1fr)_minmax(0,1.5fr)] gap-4 rounded-2xl border border-amber-400/20 bg-zinc-900/30 p-4">
+                  <div>
+                    <div className="text-sm font-black uppercase tracking-wider text-zinc-200">Heat While Away</div>
+                    <div className="text-3xl font-black tracking-tighter text-zinc-100 mt-1">
+                      {temperatureBands.away_heat_on_temp_f}-{temperatureBands.away_heat_off_temp_f}°F
+                    </div>
+                    <div className="text-xs font-semibold text-zinc-500 mt-1">
+                      Resume at or below {temperatureBands.away_heat_on_temp_f}° · pause at or above {temperatureBands.away_heat_off_temp_f}°
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-zinc-800/70 bg-black/20 p-3">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-zinc-500 mb-2">Move Band</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button onClick={() => updateTemperatureBand('away', 'shift', -1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">-1°</button>
+                        <button onClick={() => updateTemperatureBand('away', 'shift', 1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">+1°</button>
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-zinc-800/70 bg-black/20 p-3">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-zinc-500 mb-2">Band Width</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button onClick={() => updateTemperatureBand('away', 'spread', -1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">Tighter</button>
+                        <button onClick={() => updateTemperatureBand('away', 'spread', 1)} disabled={controlLoading !== null} className="px-3 py-2 text-xs font-black uppercase rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50">Wider</button>
                       </div>
                     </div>
                   </div>

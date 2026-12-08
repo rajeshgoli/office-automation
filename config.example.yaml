@@ -121,10 +121,14 @@ thresholds:
   erv_door_close_grace_seconds: 180 # Wait for motion/Mac signals before restarting away ventilation after entry
   hvac_heat_off_temp_f: 75     # Turn heat off at/above this Qingping temp
   hvac_heat_on_temp_f: 71      # Turn heat back on at/below this temp (hysteresis)
+  hvac_away_heat_on_temp_f: 55 # While AWAY (any hour), heat only at/below this temp
+  hvac_away_heat_off_temp_f: 58 # While AWAY, pause heat at/above this temp
   hvac_cool_on_temp_f: 81      # Start cooling above this Qingping temp
   hvac_cool_off_temp_f: 78     # Stop cooling at/below this temp (hysteresis)
   hvac_cool_setpoint_f: 78     # Cooling target when automation starts cooling
   hvac_door_open_grace_seconds: 180 # Let brief door openings settle before HVAC safety-off
+  sensor_stale_hours: 10        # Warn when a YoLink sensor has not reported for this long
+  mac_arrival_window_seconds: 600 # Mac activity counts as arrival only this soon after the door opened while AWAY
   motion_timeout_seconds: 60   # Time before motion absence triggers away
   mac_poll_interval_seconds: 5 # How often to check Mac occupancy
   away_stale_flush_enabled: true        # Periodic stale-air flush while away
