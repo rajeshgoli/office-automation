@@ -180,8 +180,11 @@ class SettingsRepository(private val context: Context) {
             val certificates = CertificateFactory.getInstance("X.509")
                 .generateCertificates(ByteArrayInputStream(certificateChainPem.toByteArray()))
                 .filterIsInstance<X509Certificate>()
-            val algorithm = certificates.firstOrNull()?.publicKey?.algorithm.orEmpty()
-            algorithm.equals("RSA", ignoreCase = true) || algorithm.equals("EC", ignoreCase = true)
+            // EC device certs never get through Cloudflare's mTLS (see
+            // DeviceEnrollmentRepository.generateKeyPair). Treating one as
+            // invalid sends the app back to pairing, so it doesn't sit on
+            // "unavailable" for ever.
+            certificates.firstOrNull()?.publicKey?.algorithm.equals("RSA", ignoreCase = true)
         }.getOrDefault(false)
 
     private fun deviceKeyExists(alias: String): Boolean =
