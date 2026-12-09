@@ -429,3 +429,117 @@ export class StatusWebSocket {
     this.onConnectionCallback = callback;
   }
 }
+
+// ---------------------------------------------------------------------------
+// House (home Kumo zones + Qingping monitors)
+// ---------------------------------------------------------------------------
+
+export interface HouseSensorReading {
+  temp_c: number | null;
+  humidity: number | null;
+  co2_ppm: number | null;
+  pm25: number | null;
+  pm10: number | null;
+  battery: number | null;
+  received_at: number;
+}
+
+export interface HouseSensor {
+  mac: string;
+  name: string;
+  reading: HouseSensorReading | null;
+  stale: boolean;
+  zone_serial: string | null;
+}
+
+export interface HouseZoneSettings {
+  sensor_mac: string | null;
+  automation_enabled: boolean;
+  heat_on_temp_f: number;
+  heat_off_temp_f: number;
+  cool_enabled: boolean;
+  cool_off_temp_f: number;
+  cool_on_temp_f: number;
+}
+
+export interface HouseZone {
+  serial: string;
+  name: string;
+  connected: boolean;
+  power: boolean;
+  mode: string;
+  room_temp_c: number | null;
+  heat_setpoint_c: number | null;
+  cool_setpoint_c: number | null;
+  settings: HouseZoneSettings;
+  sensor: HouseSensor | null;
+  manual_hold_until: number | null;
+  automation_status: string | null;
+}
+
+export interface HouseAction {
+  timestamp: string;
+  zone_serial: string;
+  zone_name: string | null;
+  action: string;
+  setpoint_c: number | null;
+  temp_c: number | null;
+  source: string;
+  reason: string | null;
+}
+
+export interface HouseSnapshot {
+  enabled: boolean;
+  active_control_enabled: boolean;
+  zones: HouseZone[];
+  sensors: HouseSensor[];
+  zones_updated_at: number | null;
+  kumo_error: string | null;
+  sensor_stale_seconds: number;
+  recent_actions: HouseAction[];
+  default_zone_settings: HouseZoneSettings;
+}
+
+async function houseRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await authFetch(`${API_BASE}${path}`, init);
+  if (response.status === 401) {
+    clearAuthToken();
+    throw new Error('Authentication required');
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.ok === false) {
+    throw new Error(body.error || `HTTP ${response.status}`);
+  }
+  return body as T;
+}
+
+function housePost<T>(path: string, payload: unknown = {}): Promise<T> {
+  return houseRequest<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchHouse(): Promise<HouseSnapshot> {
+  return houseRequest<HouseSnapshot>('/house');
+}
+
+export function setHouseZoneMode(serial: string, mode: string, setpoint_c?: number): Promise<{ ok: boolean }> {
+  return housePost(`/house/zones/${encodeURIComponent(serial)}/mode`, { mode, setpoint_c });
+}
+
+export function updateHouseZoneSettings(
+  serial: string,
+  update: Partial<Omit<HouseZoneSettings, 'sensor_mac'>> & { sensor_mac?: string },
+): Promise<{ ok: boolean; settings: HouseZoneSettings }> {
+  return housePost(`/house/zones/${encodeURIComponent(serial)}/settings`, update);
+}
+
+export function resumeHouseZone(serial: string): Promise<{ ok: boolean }> {
+  return housePost(`/house/zones/${encodeURIComponent(serial)}/resume`);
+}
+
+export function renameHouseSensor(mac: string, name: string): Promise<{ ok: boolean }> {
+  return housePost(`/house/sensors/${encodeURIComponent(mac)}`, { name });
+}

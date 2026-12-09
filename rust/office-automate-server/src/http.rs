@@ -47,6 +47,7 @@ use crate::{
     config::AppConfig,
     db,
     erv::{ERV_MANUAL_OVERRIDE_SECONDS, ErvFanSpeed, ErvSpeedWriter, ErvState, build_erv_writer},
+    home::HomeState,
     hvac::{
         HvacControlMode, HvacModeCommand, HvacModeWriter, HvacRuntimeSnapshot, HvacState,
         KumoHvacModeWriter,
@@ -258,6 +259,7 @@ struct AppState {
     erv_automation: ErvPolicyCoordinator,
     hvac_writer: Arc<dyn HvacModeWriter>,
     yolink: YoLinkState,
+    home: HomeState,
     started_at: f64,
 }
 
@@ -382,6 +384,7 @@ fn build_app_state(
     );
     let temperature_band_defaults = TemperatureBands::from_config(&config);
     let temperature_bands = load_hvac_temperature_bands(&config, temperature_band_defaults);
+    let home = HomeState::new(&config);
     let (status_broadcast, _) = broadcast::channel(32);
     yolink.set_status_broadcast(status_broadcast.clone());
     erv_state.set_status_broadcast(status_broadcast.clone());
@@ -411,6 +414,7 @@ fn build_app_state(
         erv_automation: erv_automation.clone(),
         hvac_writer,
         yolink,
+        home,
         started_at: unix_timestamp_now(),
     };
 
@@ -436,6 +440,11 @@ fn router_from_state(state: AppState) -> Router {
             get(hvac_temperature_bands).post(update_hvac_temperature_bands),
         )
         .route("/qingping/interval", post(qingping_interval))
+        .route("/house", get(house_snapshot))
+        .route("/house/zones/{serial}/mode", post(house_zone_mode))
+        .route("/house/zones/{serial}/settings", post(house_zone_settings))
+        .route("/house/zones/{serial}/resume", post(house_zone_resume))
+        .route("/house/sensors/{mac}", post(house_sensor_rename))
         .route("/history", get(history))
         .route("/history/sessions", get(history_sessions))
         .route("/history/co2-ohlc", get(history_co2_ohlc))
@@ -587,9 +596,15 @@ pub async fn serve(config: AppConfig) -> Result<()> {
             });
         }
     });
-    let _mqtt_runtime =
-        mqtt::start_qingping_ingress(&config, qingping, Some(qingping_policy_trigger))
-            .context("failed to start MQTT ingress")?;
+    let _mqtt_runtime = mqtt::start_qingping_ingress(
+        &config,
+        qingping,
+        Some(qingping_policy_trigger),
+        app_state.home.enabled().then(|| app_state.home.clone()),
+    )
+    .context("failed to start MQTT ingress")?;
+    let _home_interval_task = start_home_sensor_interval_push(&config, &app_state.home);
+    let _home_task = crate::home::start_home_poll(app_state.home.clone());
     let yolink_hvac_trigger: yolink::DeviceIngressHook = Arc::new({
         let app_state = app_state.clone();
         let runtime_handle = runtime_handle.clone();
@@ -617,6 +632,28 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     )
     .await
     .context("HTTP server failed")
+}
+
+/// The home monitors stream every few seconds until they are told their
+/// report interval. Send it once the broker is up; a monitor that is offline
+/// now just keeps streaming, which ingest throttles.
+fn start_home_sensor_interval_push(config: &AppConfig, home: &HomeState) -> Option<JoinHandle<()>> {
+    let interval_seconds = config.home.sensor_report_interval_seconds;
+    if !home.enabled() || interval_seconds <= 0 {
+        return None;
+    }
+    let config = config.clone();
+    let macs = home.sensor_macs();
+    Some(tokio::spawn(async move {
+        time::sleep(Duration::from_secs(5)).await;
+        for mac in macs {
+            if let Err(error) =
+                mqtt::publish_qingping_interval_to(&config, &mac, interval_seconds).await
+            {
+                tracing::warn!("failed to set home Qingping report interval: {error:#}");
+            }
+        }
+    }))
 }
 
 fn start_door_grace_policy_poll(
@@ -2080,6 +2117,109 @@ async fn update_hvac_temperature_bands(
     temperature_bands_response(active_temperature_bands(&state), &state).into_response()
 }
 
+fn house_error(status: StatusCode, error: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(json!({"ok": false, "error": error.to_string()})),
+    )
+        .into_response()
+}
+
+fn house_disabled() -> Response {
+    house_error(StatusCode::NOT_FOUND, "home automation is not enabled")
+}
+
+async fn house_snapshot(State(state): State<AppState>) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || home.snapshot()).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseZoneModePayload {
+    mode: String,
+    setpoint_c: Option<f64>,
+}
+
+async fn house_zone_mode(
+    State(state): State<AppState>,
+    Path(serial): Path<String>,
+    Json(payload): Json<HouseZoneModePayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let Some(mode) = HvacControlMode::parse(&payload.mode) else {
+        return house_error(
+            StatusCode::BAD_REQUEST,
+            "mode must be off, heat, cool or auto",
+        );
+    };
+    match state
+        .home
+        .command_zone(&serial, mode, payload.setpoint_c)
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => {
+            tracing::warn!("home zone command failed: {error:#}");
+            house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"))
+        }
+    }
+}
+
+async fn house_zone_settings(
+    State(state): State<AppState>,
+    Path(serial): Path<String>,
+    Json(payload): Json<crate::home::HomeZoneSettingsUpdate>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || home.update_zone_settings(&serial, payload)).await {
+        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+async fn house_zone_resume(State(state): State<AppState>, Path(serial): Path<String>) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    match state.home.resume_automation(&serial) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseSensorRenamePayload {
+    name: String,
+}
+
+async fn house_sensor_rename(
+    State(state): State<AppState>,
+    Path(mac): Path<String>,
+    Json(payload): Json<HouseSensorRenamePayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || home.rename_sensor(&mac, &payload.name)).await {
+        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
+        Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
 fn temperature_bands_response(bands: TemperatureBands, state: &AppState) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -3162,6 +3302,7 @@ mod tests {
             room_mode: crate::config::RoomModeConfig::default(),
             presence: crate::config::PresenceConfig::default(),
             qingping: QingpingConfig::default(),
+            home: crate::config::HomeConfig::default(),
             yolink: YoLinkConfig::default(),
             artifacts: crate::config::ArtifactConfig::default(),
             cloudflare_access: crate::config::CloudflareAccessConfig::default(),

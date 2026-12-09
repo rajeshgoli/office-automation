@@ -16,6 +16,7 @@ import { fetchStatus, ApiStatus, toFahrenheit, StatusWebSocket, setERVSpeed, set
 import Login from './Login';
 import HistoricalCharts from './HistoricalCharts';
 import OfficeReplay from './OfficeReplay';
+import HomeDashboard from './HomeDashboard';
 
 // Default state when no data available
 const DEFAULT_STATE: OfficeState = {
@@ -139,6 +140,11 @@ const App: React.FC = () => {
     hvac_expires_in: number | null;
   } | null>(null);
   const [controlLoading, setControlLoading] = useState<string | null>(null);
+  const [view, setView] = useState<'office' | 'home'>(() => (window.location.hash === '#home' ? 'home' : 'office'));
+  const selectView = (next: 'office' | 'home') => {
+    setView(next);
+    window.history.replaceState(null, '', next === 'home' ? '#home' : window.location.pathname + window.location.search);
+  };
   const [authenticated, setAuthenticated] = useState(false); // Start false, check on load
   const [authChecking, setAuthChecking] = useState(true); // Always check on load
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -561,11 +567,22 @@ const App: React.FC = () => {
     );
   }
 
-  return (
-    <div className="min-h-screen p-4 md:p-8 max-w-5xl mx-auto flex flex-col gap-6 select-none">
+  const header = (
+    <>
       {/* Header */}
       <header className="flex justify-between items-center mb-2">
-        <h1 className="text-lg font-bold tracking-tighter text-zinc-400 uppercase">Office Climate</h1>
+        <nav className="flex items-center gap-1" aria-label="Dashboard">
+          {(['office', 'home'] as const).map((target) => (
+            <button
+              key={target}
+              onClick={() => selectView(target)}
+              className={`text-lg font-bold tracking-tighter uppercase px-2 rounded-lg transition-colors
+                ${view === target ? 'text-zinc-200' : 'text-zinc-600 hover:text-zinc-400'}`}
+            >
+              {target === 'office' ? 'Office' : 'Home'}
+            </button>
+          ))}
+        </nav>
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-3">
             <span className="text-sm text-zinc-400">{userEmail}</span>
@@ -587,6 +604,21 @@ const App: React.FC = () => {
           </div>
         </div>
       </header>
+    </>
+  );
+
+  if (view === 'home') {
+    return (
+      <div className="min-h-screen p-4 md:p-8 max-w-5xl mx-auto flex flex-col gap-6 select-none">
+        {header}
+        <HomeDashboard />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen p-4 md:p-8 max-w-5xl mx-auto flex flex-col gap-6 select-none">
+      {header}
 
       {notifications.length > 0 && (
         <div className="flex flex-col gap-2">

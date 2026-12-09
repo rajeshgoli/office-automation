@@ -166,7 +166,13 @@ pub fn parse_qingping_payload(
 
 fn sensor_data(value: &Value) -> Option<&Value> {
     if let Some(local_sensor_data) = value.get("sensorData").and_then(Value::as_array) {
-        return local_sensor_data.first();
+        // A batch upload can carry several samples; the newest one is the
+        // current reading. Entries without a timestamp keep their order.
+        return local_sensor_data
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, entry)| (sample_timestamp(entry).unwrap_or(i64::MIN), *index))
+            .map(|(_, entry)| entry);
     }
 
     let is_cloud_sensor_payload = value
@@ -177,6 +183,22 @@ fn sensor_data(value: &Value) -> Option<&Value> {
     } else {
         None
     }
+}
+
+fn sample_timestamp(entry: &Value) -> Option<i64> {
+    nested_value(entry, "timestamp").and_then(Value::as_i64)
+}
+
+/// Unix seconds of the sample a payload's reading came from, if it says.
+pub fn payload_sample_timestamp(raw: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    sample_timestamp(sensor_data(&value)?)
+}
+
+/// Battery percentage of the sample a payload's reading came from.
+pub fn payload_battery(raw: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    nested_i64(sensor_data(&value)?, "battery")
 }
 
 fn nested_value<'a>(sensor_data: &'a Value, name: &str) -> Option<&'a Value> {
@@ -238,6 +260,24 @@ fn validate_optional_i64(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_payload_uses_the_newest_sample() {
+        let payload = br#"{
+            "type": "17",
+            "mac": "AABBCCDDEEFF",
+            "sensorData": [
+                {"timestamp": {"value": 1000}, "temperature": {"value": 19.0}, "battery": {"value": 90}},
+                {"timestamp": {"value": 1060}, "temperature": {"value": 19.5}, "battery": {"value": 89}}
+            ]
+        }"#;
+        let reading = parse_qingping_payload(payload, "AABBCCDDEEFF")
+            .expect("parse")
+            .expect("reading");
+        assert_eq!(reading.temp_c, Some(19.5));
+        assert_eq!(payload_sample_timestamp(&reading.raw_data), Some(1060));
+        assert_eq!(payload_battery(&reading.raw_data), Some(89));
+    }
 
     #[test]
     fn parses_local_sensor_data_payload() {
