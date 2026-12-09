@@ -32,10 +32,7 @@ use crate::{
         send_kumo_zone_command,
     },
     philips::{LockStatus, PhilipsClient},
-    policy::{HvacBandAction, HvacMode, get_hvac_band_action},
     qingping::{QingpingReading, normalize_device_mac, payload_battery, payload_sample_timestamp},
-    state::OccupancyState,
-    status::TemperatureBands,
 };
 
 pub const HOME_SETTINGS_KEY: &str = "home_settings";
@@ -44,8 +41,12 @@ pub const HOME_SETTINGS_KEY: &str = "home_settings";
 /// made by hand.
 const COMMAND_SETTLE_SECONDS: f64 = 5.0 * 60.0;
 const RECENT_ACTION_LIMIT: usize = 30;
-const MIN_TEMP_F: i64 = 45;
-const MAX_TEMP_F: i64 = 90;
+const MIN_TARGET_TEMP_F: i64 = 55;
+const MAX_TARGET_TEMP_F: i64 = 85;
+const DEFAULT_TARGET_TEMP_F: i64 = 68;
+/// A room set to heat starts this far below its set temperature and stops
+/// this far above it (the other way round for cool).
+const BAND_HALF_WIDTH_F: f64 = 1.5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HomeSensorReading {
@@ -74,78 +75,92 @@ pub struct HomeZone {
     pub cool_setpoint_c: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a room is set to. Heat and Cool mean OA keeps the room at
+/// `target_temp_f` from its monitor, switching the unit on and off around it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZoneMode {
+    #[default]
+    Off,
+    Heat,
+    Cool,
+}
+
+impl ZoneMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "heat" => Some(Self::Heat),
+            "cool" => Some(Self::Cool),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomeZoneSettings {
     pub sensor_mac: Option<String>,
-    pub automation_enabled: bool,
-    pub heat_on_temp_f: i64,
-    pub heat_off_temp_f: i64,
-    pub cool_enabled: bool,
-    pub cool_off_temp_f: i64,
-    pub cool_on_temp_f: i64,
+    pub mode: ZoneMode,
+    /// The set temperature. The unit runs until the monitor reads
+    /// `band_half_width_f` past it, and starts again `band_half_width_f`
+    /// short of it.
+    pub target_temp_f: i64,
+    // Settings saved before set temperatures. Read once by `migrate`, never
+    // written back.
+    #[serde(rename = "automation_enabled", skip_serializing)]
+    legacy_automation_enabled: Option<bool>,
+    #[serde(rename = "heat_on_temp_f", skip_serializing)]
+    legacy_heat_on_temp_f: Option<i64>,
+    #[serde(rename = "heat_off_temp_f", skip_serializing)]
+    legacy_heat_off_temp_f: Option<i64>,
 }
 
 impl Default for HomeZoneSettings {
     fn default() -> Self {
         Self {
             sensor_mac: None,
-            automation_enabled: false,
-            heat_on_temp_f: 66,
-            heat_off_temp_f: 69,
-            cool_enabled: false,
-            cool_off_temp_f: 75,
-            cool_on_temp_f: 78,
+            mode: ZoneMode::Off,
+            target_temp_f: DEFAULT_TARGET_TEMP_F,
+            legacy_automation_enabled: None,
+            legacy_heat_on_temp_f: None,
+            legacy_heat_off_temp_f: None,
         }
     }
 }
 
 impl HomeZoneSettings {
     pub fn validate(&self) -> Result<()> {
-        for (label, value) in [
-            ("heat_on_temp_f", self.heat_on_temp_f),
-            ("heat_off_temp_f", self.heat_off_temp_f),
-            ("cool_off_temp_f", self.cool_off_temp_f),
-            ("cool_on_temp_f", self.cool_on_temp_f),
-        ] {
-            if !(MIN_TEMP_F..=MAX_TEMP_F).contains(&value) {
-                bail!("{label} must be between {MIN_TEMP_F} and {MAX_TEMP_F} F");
-            }
-        }
-        if self.heat_on_temp_f >= self.heat_off_temp_f {
-            bail!("heat_on_temp_f must be below heat_off_temp_f");
-        }
-        if self.cool_off_temp_f >= self.cool_on_temp_f {
-            bail!("cool_off_temp_f must be below cool_on_temp_f");
-        }
-        if self.heat_off_temp_f > self.cool_off_temp_f {
-            bail!("heat_off_temp_f must not be above cool_off_temp_f");
+        if !(MIN_TARGET_TEMP_F..=MAX_TARGET_TEMP_F).contains(&self.target_temp_f) {
+            bail!("set temperature must be between {MIN_TARGET_TEMP_F} and {MAX_TARGET_TEMP_F} F");
         }
         Ok(())
     }
 
-    fn bands(&self) -> TemperatureBands {
-        TemperatureBands {
-            heat_on_temp_f: self.heat_on_temp_f,
-            heat_off_temp_f: self.heat_off_temp_f,
-            cool_off_temp_f: self.cool_off_temp_f,
-            cool_on_temp_f: self.cool_on_temp_f,
-            away_heat_on_temp_f: self.heat_on_temp_f,
-            away_heat_off_temp_f: self.heat_off_temp_f,
+    /// Turns a heat band saved before set temperatures into one: automation
+    /// on becomes Heat, and the set temperature is the band's middle.
+    fn migrate(&mut self) {
+        if let (Some(on), Some(off)) = (
+            self.legacy_heat_on_temp_f.take(),
+            self.legacy_heat_off_temp_f.take(),
+        ) {
+            self.target_temp_f = ((on + off) as f64 / 2.0)
+                .round()
+                .clamp(MIN_TARGET_TEMP_F as f64, MAX_TARGET_TEMP_F as f64)
+                as i64;
+        }
+        if self.legacy_automation_enabled.take() == Some(true) && self.mode == ZoneMode::Off {
+            self.mode = ZoneMode::Heat;
         }
     }
 }
 
-/// Partial update from the Home tab. `sensor_mac: ""` unpairs the zone.
+/// Partial update from the app. `sensor_mac: ""` unpairs the zone.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HomeZoneSettingsUpdate {
     pub sensor_mac: Option<String>,
-    pub automation_enabled: Option<bool>,
-    pub heat_on_temp_f: Option<i64>,
-    pub heat_off_temp_f: Option<i64>,
-    pub cool_enabled: Option<bool>,
-    pub cool_off_temp_f: Option<i64>,
-    pub cool_on_temp_f: Option<i64>,
+    pub mode: Option<String>,
+    pub target_temp_f: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -228,6 +243,11 @@ pub struct HomeSnapshot {
     pub sensor_stale_seconds: u64,
     pub recent_actions: Vec<HomeActionRow>,
     pub default_zone_settings: HomeZoneSettings,
+    /// The unit starts this far short of the set temperature and stops this
+    /// far past it.
+    pub band_half_width_f: f64,
+    pub min_target_temp_f: i64,
+    pub max_target_temp_f: i64,
     /// Absent when no lock is configured.
     pub lock: Option<HomeLockView>,
 }
@@ -240,6 +260,8 @@ pub struct HomeZoneView {
     pub sensor: Option<HomeSensorView>,
     pub manual_hold_until: Option<f64>,
     pub automation_status: Option<String>,
+    /// heating, cooling, idle (set to heat or cool, unit resting) or off.
+    pub activity: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,7 +275,7 @@ pub struct HomeSensorView {
 
 impl HomeState {
     pub fn new(config: &AppConfig) -> Self {
-        let settings =
+        let mut settings =
             match db::get_setting::<HomeSettings>(&config.runtime.database_path, HOME_SETTINGS_KEY)
             {
                 Ok(settings) => settings.unwrap_or_default(),
@@ -262,6 +284,9 @@ impl HomeState {
                     HomeSettings::default()
                 }
             };
+        for zone in settings.zones.values_mut() {
+            zone.migrate();
+        }
         Self {
             inner: Arc::new(RwLock::new(HomeInner {
                 settings,
@@ -372,9 +397,8 @@ impl HomeState {
             .into_iter()
             .map(|mac| self.sensor_view(&inner, &mac, paired.get(&mac).cloned(), now))
             .collect();
-        let zones = inner
-            .zones
-            .iter()
+        let zones = order_zones(&inner.zones, &self.config.zone_order)
+            .into_iter()
             .map(|zone| {
                 let settings = inner
                     .settings
@@ -389,12 +413,13 @@ impl HomeState {
                 let runtime = inner.runtime.get(&zone.serial);
                 HomeZoneView {
                     zone: zone.clone(),
-                    settings,
                     sensor,
                     manual_hold_until: runtime
                         .and_then(|runtime| runtime.manual_hold_until)
                         .filter(|until| *until > now),
                     automation_status: runtime.and_then(|runtime| runtime.status.clone()),
+                    activity: zone_activity(zone, &settings),
+                    settings,
                 }
             })
             .collect();
@@ -409,6 +434,9 @@ impl HomeState {
             sensor_stale_seconds: self.config.sensor_stale_seconds,
             recent_actions,
             default_zone_settings: HomeZoneSettings::default(),
+            band_half_width_f: BAND_HALF_WIDTH_F,
+            min_target_temp_f: MIN_TARGET_TEMP_F,
+            max_target_temp_f: MAX_TARGET_TEMP_F,
             lock: self.door_lock.as_ref().map(|_| HomeLockView {
                 status: inner.lock.clone(),
                 updated_at: inner.lock_updated_at,
@@ -614,45 +642,82 @@ impl HomeState {
         for serial in serials {
             // Decide each zone just before acting on it: a settings change
             // made while an earlier zone's write was in flight must count.
-            let now = unix_now();
-            let Some((zone, decision)) = self.decide_zone_now(&serial, now) else {
-                continue;
-            };
-            match decision {
-                ZoneDecision::Idle(status) => self.set_status(&zone.serial, status),
-                ZoneDecision::Command {
-                    command,
-                    action,
-                    temp_f,
-                } => {
-                    if !self.config.active_control_enabled {
-                        self.set_status(
-                            &zone.serial,
-                            format!("would {action} at {temp_f:.1}F (home control is off)"),
+            self.run_zone(&serial, "automation").await;
+        }
+    }
+
+    /// Acts on a room's new mode or set temperature straight away rather than
+    /// at the next poll. A change from the app is the household's decision,
+    /// so it ends any Kumo-app hold and skips the wait between automated
+    /// writes.
+    pub async fn apply_zone_now(&self, serial: &str) -> Result<()> {
+        let _guard = self.command_lock.lock().await;
+        let zone = self
+            .zone(serial)
+            .ok_or_else(|| anyhow!("unknown home zone {serial}"))?;
+        let mode = {
+            let mut inner = self.write();
+            let runtime = inner.runtime.entry(serial.to_string()).or_default();
+            runtime.manual_hold_until = None;
+            runtime.last_command_at = None;
+            inner
+                .settings
+                .zones
+                .get(serial)
+                .map(|settings| settings.mode)
+                .unwrap_or_default()
+        };
+        if mode != ZoneMode::Off {
+            self.run_zone(serial, "app").await;
+            return Ok(());
+        }
+        if zone.mode != "off" {
+            self.send(&zone, HvacModeCommand::new(HvacControlMode::Off, None))
+                .await?;
+            self.mark_commanded(serial, HvacControlMode::Off, unix_now(), None);
+            self.log_action(&zone, "off", None, None, "app", "set to off");
+        }
+        self.set_status(serial, "off".to_string());
+        Ok(())
+    }
+
+    /// One zone's decision, acted on. Callers hold `command_lock`.
+    async fn run_zone(&self, serial: &str, source: &str) {
+        let now = unix_now();
+        let Some((zone, decision)) = self.decide_zone_now(serial, now) else {
+            return;
+        };
+        match decision {
+            ZoneDecision::Idle(status) => self.set_status(&zone.serial, status),
+            ZoneDecision::Command {
+                command,
+                action,
+                temp_f,
+            } => {
+                if !self.config.active_control_enabled {
+                    self.set_status(
+                        &zone.serial,
+                        format!("would {action} at {temp_f:.1}F (home control is off)"),
+                    );
+                    return;
+                }
+                let reason = format!("{action} at {temp_f:.1}F");
+                match self.send(&zone, command).await {
+                    Ok(()) => {
+                        self.mark_commanded(&zone.serial, command.mode, now, None);
+                        self.set_status(&zone.serial, reason.clone());
+                        self.log_action(
+                            &zone,
+                            command.mode.as_str(),
+                            command_setpoint(command),
+                            Some(fahrenheit_to_celsius(temp_f)),
+                            source,
+                            &reason,
                         );
-                        continue;
                     }
-                    let reason = format!("{action} at {temp_f:.1}F");
-                    match self.send(&zone, command).await {
-                        Ok(()) => {
-                            self.mark_commanded(&zone.serial, command.mode, now, None);
-                            self.set_status(&zone.serial, reason.clone());
-                            self.log_action(
-                                &zone,
-                                command.mode.as_str(),
-                                command_setpoint(command),
-                                Some(fahrenheit_to_celsius(temp_f)),
-                                "automation",
-                                &reason,
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                "home zone {} automation write failed: {error:#}",
-                                zone.name
-                            );
-                            self.set_status(&zone.serial, format!("{action} failed: {error}"));
-                        }
+                    Err(error) => {
+                        tracing::warn!("home zone {} write failed: {error:#}", zone.name);
+                        self.set_status(&zone.serial, format!("{action} failed: {error}"));
                     }
                 }
             }
@@ -747,23 +812,12 @@ impl HomeState {
         if let Some(sensor_mac) = sensor_mac {
             settings.sensor_mac = sensor_mac;
         }
-        if let Some(value) = update.automation_enabled {
-            settings.automation_enabled = value;
+        if let Some(mode) = update.mode.as_deref() {
+            settings.mode =
+                ZoneMode::parse(mode).ok_or_else(|| anyhow!("mode must be off, heat or cool"))?;
         }
-        if let Some(value) = update.heat_on_temp_f {
-            settings.heat_on_temp_f = value;
-        }
-        if let Some(value) = update.heat_off_temp_f {
-            settings.heat_off_temp_f = value;
-        }
-        if let Some(value) = update.cool_enabled {
-            settings.cool_enabled = value;
-        }
-        if let Some(value) = update.cool_off_temp_f {
-            settings.cool_off_temp_f = value;
-        }
-        if let Some(value) = update.cool_on_temp_f {
-            settings.cool_on_temp_f = value;
+        if let Some(value) = update.target_temp_f {
+            settings.target_temp_f = value;
         }
         settings.validate()?;
 
@@ -773,12 +827,8 @@ impl HomeState {
             for (other_serial, other) in next.zones.iter_mut() {
                 if other_serial != serial && other.sensor_mac.as_deref() == Some(mac.as_str()) {
                     other.sensor_mac = None;
-                    other.automation_enabled = false;
                 }
             }
-        }
-        if settings.sensor_mac.is_none() {
-            settings.automation_enabled = false;
         }
         next.zones.insert(serial.to_string(), settings.clone());
         db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
@@ -995,7 +1045,30 @@ fn note_reported_mode(
     }
 }
 
-/// The office band, applied to one zone with its paired monitor.
+/// Zones in `zone_order` (names, case-insensitive) first, in that order; the
+/// rest after them in Kumo's order.
+fn order_zones<'a>(zones: &'a [HomeZone], zone_order: &[String]) -> Vec<&'a HomeZone> {
+    let rank = |zone: &HomeZone| {
+        zone_order
+            .iter()
+            .position(|name| name.trim().eq_ignore_ascii_case(zone.name.trim()))
+            .unwrap_or(usize::MAX)
+    };
+    let mut ordered: Vec<&HomeZone> = zones.iter().collect();
+    ordered.sort_by_key(|zone| rank(zone));
+    ordered
+}
+
+fn zone_activity(zone: &HomeZone, settings: &HomeZoneSettings) -> &'static str {
+    match zone.mode.as_str() {
+        "heat" => "heating",
+        "cool" => "cooling",
+        _ if settings.mode != ZoneMode::Off => "idle",
+        _ => "off",
+    }
+}
+
+/// Hysteresis around the room's set temperature, from its paired monitor.
 pub fn decide_zone(
     zone: &HomeZone,
     settings: &HomeZoneSettings,
@@ -1005,8 +1078,8 @@ pub fn decide_zone(
     now: f64,
 ) -> ZoneDecision {
     let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
-    if !settings.automation_enabled {
-        return idle("automation off");
+    if settings.mode == ZoneMode::Off {
+        return idle("off");
     }
     if settings.sensor_mac.is_none() {
         return idle("no monitor paired");
@@ -1024,7 +1097,7 @@ pub fn decide_zone(
         return idle("indoor unit is offline");
     }
     if runtime.manual_hold_until.is_some_and(|until| until > now) {
-        return idle("holding after a manual change");
+        return idle("holding after a change in the Kumo app");
     }
     if runtime
         .last_command_at
@@ -1032,59 +1105,60 @@ pub fn decide_zone(
     {
         return idle("waiting after the last change");
     }
-    let mode = match zone.mode.as_str() {
-        "off" => HvacMode::Off,
-        "heat" => HvacMode::Heat,
-        "cool" => HvacMode::Cool,
-        "auto" => return idle("unit is in auto; automation runs from heat, cool or off"),
-        other => return idle(&format!("unit is in {other}; automation leaves it alone")),
-    };
 
     let temp_f = celsius_to_fahrenheit(temp_c);
-    let action = get_hvac_band_action(
-        Some(temp_f),
-        mode,
-        OccupancyState::Present,
-        false,
-        0.0,
-        &settings.bands(),
-    );
-    match action {
-        None => idle("in band"),
-        Some(HvacBandAction::StartCool) if !settings.cool_enabled => idle("in band"),
-        Some(HvacBandAction::PauseHeat) => ZoneDecision::Command {
-            command: HvacModeCommand::new(HvacControlMode::Off, None),
-            action: "pause heat",
-            temp_f,
-        },
-        Some(HvacBandAction::StopCool) => ZoneDecision::Command {
-            command: HvacModeCommand::new(HvacControlMode::Off, None),
-            action: "stop cool",
-            temp_f,
-        },
-        Some(HvacBandAction::StartHeat) => ZoneDecision::Command {
-            command: HvacModeCommand::new(
-                HvacControlMode::Heat,
-                Some(heat_start_setpoint_c(zone, settings)),
-            ),
-            action: "start heat",
-            temp_f,
-        },
-        Some(HvacBandAction::StartCool) => ZoneDecision::Command {
-            command: HvacModeCommand::new(
-                HvacControlMode::Cool,
-                Some(cool_start_setpoint_c(zone, settings)),
-            ),
-            action: "start cool",
-            temp_f,
-        },
+    let target_f = settings.target_temp_f as f64;
+    let width_f = BAND_HALF_WIDTH_F;
+    let stop = |action: &'static str| ZoneDecision::Command {
+        command: HvacModeCommand::new(HvacControlMode::Off, None),
+        action,
+        temp_f,
+    };
+    match settings.mode {
+        ZoneMode::Off => idle("off"),
+        ZoneMode::Heat => {
+            let start = ZoneDecision::Command {
+                command: HvacModeCommand::new(
+                    HvacControlMode::Heat,
+                    Some(heat_start_setpoint_c(zone, target_f + width_f)),
+                ),
+                action: "start heat",
+                temp_f,
+            };
+            match zone.mode.as_str() {
+                "heat" if temp_f >= target_f + width_f => stop("pause heat"),
+                "heat" => idle("heating"),
+                _ if temp_f <= target_f - width_f => start,
+                "off" => idle("in band"),
+                // Cool, auto, dry or fan while the room is set to heat, and
+                // no Kumo-app hold is left: the room's setting wins.
+                _ => stop("stop the unit"),
+            }
+        }
+        ZoneMode::Cool => {
+            let start = ZoneDecision::Command {
+                command: HvacModeCommand::new(
+                    HvacControlMode::Cool,
+                    Some(cool_start_setpoint_c(zone, target_f - width_f)),
+                ),
+                action: "start cool",
+                temp_f,
+            };
+            match zone.mode.as_str() {
+                "cool" if temp_f <= target_f - width_f => stop("stop cool"),
+                "cool" => idle("cooling"),
+                _ if temp_f >= target_f + width_f => start,
+                "off" => idle("in band"),
+                _ => stop("stop the unit"),
+            }
+        }
     }
 }
 
-/// The unit's own setpoint is only a backstop: it must sit above the band's
-/// off point, or the unit would stop heating before the room got there.
-fn heat_start_setpoint_c(zone: &HomeZone, settings: &HomeZoneSettings) -> f64 {
-    let floor = fahrenheit_to_celsius(settings.heat_off_temp_f as f64) + 1.0;
+/// The unit's own setpoint is only a backstop: it must sit above the point
+/// where OA stops heating, or the unit would stop before the room got there.
+fn heat_start_setpoint_c(zone: &HomeZone, stop_at_f: f64) -> f64 {
+    let floor = fahrenheit_to_celsius(stop_at_f) + 1.0;
     round_half_degree(
         zone.heat_setpoint_c
             .unwrap_or(floor)
@@ -1093,8 +1167,8 @@ fn heat_start_setpoint_c(zone: &HomeZone, settings: &HomeZoneSettings) -> f64 {
     )
 }
 
-fn cool_start_setpoint_c(zone: &HomeZone, settings: &HomeZoneSettings) -> f64 {
-    let ceiling = fahrenheit_to_celsius(settings.cool_off_temp_f as f64) - 1.0;
+fn cool_start_setpoint_c(zone: &HomeZone, stop_at_f: f64) -> f64 {
+    let ceiling = fahrenheit_to_celsius(stop_at_f) - 1.0;
     round_half_degree(
         zone.cool_setpoint_c
             .unwrap_or(ceiling)
@@ -1175,10 +1249,12 @@ mod tests {
         }
     }
 
+    /// Set to heat at 70F: heat starts at 68.5F and stops at 71.5F.
     fn enabled_settings() -> HomeZoneSettings {
         HomeZoneSettings {
             sensor_mac: Some("AABBCCDDEEFF".to_string()),
-            automation_enabled: true,
+            mode: ZoneMode::Heat,
+            target_temp_f: 70,
             ..HomeZoneSettings::default()
         }
     }
@@ -1214,51 +1290,72 @@ mod tests {
     }
 
     #[test]
-    fn heat_band_starts_and_pauses_from_the_monitor_reading() {
+    fn heat_runs_one_and_a_half_degrees_either_side_of_the_set_temperature() {
         let settings = enabled_settings();
         assert_eq!(
-            commanded_mode(&decide("off", 65.5, &settings)),
+            commanded_mode(&decide("off", 68.5, &settings)),
             Some(HvacControlMode::Heat)
         );
-        assert_eq!(commanded_mode(&decide("off", 67.0, &settings)), None);
-        assert_eq!(commanded_mode(&decide("heat", 68.0, &settings)), None);
+        assert_eq!(commanded_mode(&decide("off", 69.0, &settings)), None);
+        assert_eq!(commanded_mode(&decide("heat", 71.0, &settings)), None);
         assert_eq!(
-            commanded_mode(&decide("heat", 69.0, &settings)),
+            commanded_mode(&decide("heat", 71.5, &settings)),
             Some(HvacControlMode::Off)
         );
     }
 
     #[test]
-    fn heat_start_setpoint_sits_above_the_band_off_point() {
-        // The unit's own setpoint is 16 C; heat_off 69F is 20.6 C.
+    fn heat_start_setpoint_sits_above_the_stop_point() {
+        // The unit's own setpoint is 16 C; OA stops at 71.5F, 21.9 C.
         let ZoneDecision::Command { command, .. } = decide("off", 64.0, &enabled_settings()) else {
             panic!("expected a command");
         };
-        assert_eq!(command.setpoint_c, Some(21.5));
+        assert_eq!(command.setpoint_c, Some(23.0));
     }
 
     #[test]
-    fn cooling_needs_its_own_switch() {
-        let mut settings = enabled_settings();
-        assert_eq!(commanded_mode(&decide("off", 80.0, &settings)), None);
-        settings.cool_enabled = true;
+    fn cool_mirrors_heat() {
+        let settings = HomeZoneSettings {
+            mode: ZoneMode::Cool,
+            target_temp_f: 74,
+            ..enabled_settings()
+        };
+        assert_eq!(commanded_mode(&decide("off", 75.0, &settings)), None);
         assert_eq!(
-            commanded_mode(&decide("off", 80.0, &settings)),
+            commanded_mode(&decide("off", 75.5, &settings)),
             Some(HvacControlMode::Cool)
         );
+        assert_eq!(commanded_mode(&decide("cool", 73.0, &settings)), None);
         assert_eq!(
-            commanded_mode(&decide("cool", 75.0, &settings)),
+            commanded_mode(&decide("cool", 72.5, &settings)),
             Some(HvacControlMode::Off)
         );
     }
 
     #[test]
-    fn automation_stays_idle_without_a_fresh_paired_reading() {
-        let mut settings = enabled_settings();
-        settings.automation_enabled = false;
+    fn a_unit_in_another_mode_follows_the_room_setting() {
+        let settings = enabled_settings();
+        // In band but cooling while the room is set to heat: stop it.
+        assert_eq!(
+            commanded_mode(&decide("cool", 70.0, &settings)),
+            Some(HvacControlMode::Off)
+        );
+        // Cold and in auto: heat.
+        assert_eq!(
+            commanded_mode(&decide("auto", 60.0, &settings)),
+            Some(HvacControlMode::Heat)
+        );
+    }
+
+    #[test]
+    fn automation_stays_idle_when_off_or_without_a_fresh_paired_reading() {
+        let settings = HomeZoneSettings {
+            mode: ZoneMode::Off,
+            ..enabled_settings()
+        };
         assert_eq!(
             decide("off", 60.0, &settings),
-            ZoneDecision::Idle("automation off".into())
+            ZoneDecision::Idle("off".into())
         );
 
         let settings = enabled_settings();
@@ -1308,13 +1405,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_and_dry_modes_are_left_alone() {
-        let settings = enabled_settings();
-        assert_eq!(commanded_mode(&decide("auto", 60.0, &settings)), None);
-        assert_eq!(commanded_mode(&decide("dry", 60.0, &settings)), None);
-    }
-
-    #[test]
     fn a_mode_changed_outside_oa_starts_a_hold() {
         let mut runtime = ZoneRuntime::default();
         assert!(!note_reported_mode(&mut runtime, "off", NOW, 7_200.0));
@@ -1358,14 +1448,51 @@ mod tests {
     }
 
     #[test]
-    fn zone_settings_reject_inverted_bands() {
+    fn zone_settings_reject_an_out_of_range_set_temperature() {
         let mut settings = HomeZoneSettings::default();
         settings.validate().expect("defaults are valid");
-        settings.heat_on_temp_f = settings.heat_off_temp_f;
+        settings.target_temp_f = MAX_TARGET_TEMP_F + 1;
         assert!(settings.validate().is_err());
-        let mut settings = HomeZoneSettings::default();
-        settings.heat_off_temp_f = settings.cool_off_temp_f + 1;
-        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn a_saved_heat_band_becomes_a_set_temperature() {
+        let mut settings: HomeZoneSettings = serde_json::from_value(json!({
+            "sensor_mac": "AABBCCDDEEFF",
+            "automation_enabled": true,
+            "heat_on_temp_f": 66,
+            "heat_off_temp_f": 69,
+            "cool_enabled": false
+        }))
+        .expect("legacy settings");
+        settings.migrate();
+        assert_eq!(settings.mode, ZoneMode::Heat);
+        assert_eq!(settings.target_temp_f, 68);
+        let saved = serde_json::to_value(&settings).expect("serialize");
+        assert!(saved.get("heat_on_temp_f").is_none());
+
+        let mut off: HomeZoneSettings = serde_json::from_value(json!({
+            "automation_enabled": false,
+            "heat_on_temp_f": 66,
+            "heat_off_temp_f": 69
+        }))
+        .expect("legacy settings");
+        off.migrate();
+        assert_eq!(off.mode, ZoneMode::Off);
+    }
+
+    #[test]
+    fn named_zones_come_first() {
+        let mut a = zone("off");
+        a.name = "Living room".into();
+        let mut b = zone("off");
+        b.name = "Kids bedroom".into();
+        let mut c = zone("off");
+        c.name = "Sunroom".into();
+        let zones = vec![a, b, c];
+        let ordered = order_zones(&zones, &["kids BEDROOM".to_string()]);
+        let names: Vec<&str> = ordered.iter().map(|zone| zone.name.as_str()).collect();
+        assert_eq!(names, ["Kids bedroom", "Living room", "Sunroom"]);
     }
 
     #[test]

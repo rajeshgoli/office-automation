@@ -9,15 +9,20 @@ import com.rajesh.home.data.DeviceNotAuthorizedException
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
 import com.rajesh.home.data.HouseZone
+import com.rajesh.home.data.RoomMode
 import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.oa.core.ui.update.AppUpdateController
 import com.rajesh.oa.core.ui.update.UpdateBannerUiState
 import com.rajesh.oa.core.update.AppUpdateRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonObject
+
+/** A room change the server hasn't confirmed yet, shown straight away. */
+data class PendingRoom(val mode: RoomMode? = null, val targetTempF: Int? = null)
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = SettingsRepository(application)
@@ -45,8 +50,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _notEnrolled = MutableStateFlow(false)
     val notEnrolled: StateFlow<Boolean> = _notEnrolled
 
-    private val _busyZone = MutableStateFlow<String?>(null)
-    val busyZone: StateFlow<String?> = _busyZone
+    /** Keyed by zone serial. */
+    private val _pending = MutableStateFlow<Map<String, PendingRoom>>(emptyMap())
+    val pending: StateFlow<Map<String, PendingRoom>> = _pending
+    private val targetJobs = mutableMapOf<String, Job>()
 
     private val _lockBusy = MutableStateFlow(false)
     val lockBusy: StateFlow<Boolean> = _lockBusy
@@ -65,10 +72,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshNow() {
-        viewModelScope.launch { refresh() }
-    }
-
     private suspend fun refresh() {
         runCatching { house.snapshot() }
             .onSuccess {
@@ -83,22 +86,57 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    fun setZoneMode(zone: HouseZone, mode: String, setpointC: Double? = null) =
-        zoneCommand(zone) { house.setZoneMode(zone.serial, mode, setpointC) }
+    fun setRoomMode(zone: HouseZone, mode: RoomMode) {
+        // A set temperature still waiting to be sent goes along with the mode.
+        val target = if (targetJobs.remove(zone.serial)?.also { it.cancel() } != null) {
+            _pending.value[zone.serial]?.targetTempF
+        } else {
+            null
+        }
+        _pending.update { pending ->
+            pending + (zone.serial to (pending[zone.serial] ?: PendingRoom()).copy(mode = mode))
+        }
+        sendRoom(zone, mode = mode, targetTempF = target)
+    }
 
-    fun updateZoneSettings(zone: HouseZone, update: JsonObject) =
-        zoneCommand(zone) { house.updateZoneSettings(zone.serial, update) }
+    /**
+     * Moves the set temperature by [delta] degrees. Taps in quick succession
+     * are sent as one change once they stop.
+     */
+    fun nudgeTarget(zone: HouseZone, delta: Int) {
+        val snapshot = _snapshot.value ?: return
+        val current = _pending.value[zone.serial]?.targetTempF ?: zone.settings.targetTempF
+        val next = (current + delta).coerceIn(snapshot.minTargetTempF, snapshot.maxTargetTempF)
+        if (next == current) return
+        _pending.update { pending ->
+            pending + (zone.serial to (pending[zone.serial] ?: PendingRoom()).copy(targetTempF = next))
+        }
+        targetJobs.remove(zone.serial)?.cancel()
+        targetJobs[zone.serial] = viewModelScope.launch {
+            delay(TARGET_DEBOUNCE_MS)
+            targetJobs.remove(zone.serial)
+            sendRoom(zone, targetTempF = next)
+        }
+    }
 
-    fun resumeZone(zone: HouseZone) = zoneCommand(zone) { house.resumeZone(zone.serial) }
-
-    private fun zoneCommand(zone: HouseZone, action: suspend () -> Unit) {
-        if (_busyZone.value != null) return
-        _busyZone.value = zone.serial
+    private fun sendRoom(zone: HouseZone, mode: RoomMode? = null, targetTempF: Int? = null) {
         _commandError.value = null
         viewModelScope.launch {
-            runCatching { action() }
-                .onFailure { e -> _commandError.value = "${zone.name}: ${e.message}" }
-            _busyZone.value = null
+            runCatching { house.setRoom(zone.serial, mode = mode, targetTempF = targetTempF) }
+                .onFailure { e -> _commandError.value = "Couldn't change ${zone.name}: ${e.message}" }
+            refresh()
+            // Keep showing a set temperature still waiting to be sent.
+            if (targetJobs[zone.serial] == null) {
+                _pending.update { it - zone.serial }
+            }
+        }
+    }
+
+    fun resumeZone(zone: HouseZone) {
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.resumeZone(zone.serial) }
+                .onFailure { e -> _commandError.value = "Couldn't resume ${zone.name}: ${e.message}" }
             refresh()
         }
     }
@@ -109,17 +147,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _commandError.value = null
         viewModelScope.launch {
             runCatching { house.setDoorLock(unlock) }
-                .onFailure { e -> _commandError.value = "Front door: ${e.message}" }
+                .onFailure { e ->
+                    _commandError.value = "Couldn't ${if (unlock) "unlock" else "lock"} the door: ${e.message}"
+                }
             _lockBusy.value = false
-            refresh()
-        }
-    }
-
-    fun renameSensor(mac: String, name: String) {
-        _commandError.value = null
-        viewModelScope.launch {
-            runCatching { house.renameSensor(mac, name.trim()) }
-                .onFailure { e -> _commandError.value = "Rename failed: ${e.message}" }
             refresh()
         }
     }
@@ -138,5 +169,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val TAG = "HomeVM"
         const val APP_SLUG = "home"
         const val POLL_MS = 10_000L
+        const val TARGET_DEBOUNCE_MS = 700L
     }
 }

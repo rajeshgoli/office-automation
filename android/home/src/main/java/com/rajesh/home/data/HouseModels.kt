@@ -3,16 +3,18 @@ package com.rajesh.home.data
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** `GET /house`: zones, air monitors, the front door lock and recent changes. */
+/** `GET /house`: rooms and the front door. */
 @Serializable
 data class HouseSnapshot(
     val enabled: Boolean = false,
     @SerialName("active_control_enabled") val activeControlEnabled: Boolean = false,
+    /** In the household's order: the room used most comes first. */
     val zones: List<HouseZone> = emptyList(),
-    val sensors: List<HouseSensor> = emptyList(),
-    @SerialName("zones_updated_at") val zonesUpdatedAt: Double? = null,
     @SerialName("kumo_error") val kumoError: String? = null,
-    @SerialName("recent_actions") val recentActions: List<HouseAction> = emptyList(),
+    /** A room set to heat starts this far below its set temperature and stops this far above. */
+    @SerialName("band_half_width_f") val bandHalfWidthF: Double = 1.5,
+    @SerialName("min_target_temp_f") val minTargetTempF: Int = 55,
+    @SerialName("max_target_temp_f") val maxTargetTempF: Int = 85,
     /** Absent when no front door lock is configured. */
     val lock: HouseLock? = null,
 )
@@ -23,7 +25,6 @@ data class HouseSensorReading(
     val humidity: Double? = null,
     @SerialName("co2_ppm") val co2Ppm: Int? = null,
     val pm25: Int? = null,
-    val battery: Int? = null,
     @SerialName("received_at") val receivedAt: Double = 0.0,
 )
 
@@ -33,53 +34,50 @@ data class HouseSensor(
     val name: String,
     val reading: HouseSensorReading? = null,
     val stale: Boolean = true,
-    @SerialName("zone_serial") val zoneSerial: String? = null,
 )
+
+/** What a room is set to. */
+enum class RoomMode(val wire: String, val label: String) {
+    Off("off", "Off"),
+    Heat("heat", "Heat"),
+    Cool("cool", "Cool");
+
+    companion object {
+        fun fromWire(value: String): RoomMode = entries.firstOrNull { it.wire == value } ?: Off
+    }
+}
 
 @Serializable
 data class HouseZoneSettings(
     @SerialName("sensor_mac") val sensorMac: String? = null,
-    @SerialName("automation_enabled") val automationEnabled: Boolean = false,
-    @SerialName("heat_on_temp_f") val heatOnTempF: Int = 0,
-    @SerialName("heat_off_temp_f") val heatOffTempF: Int = 0,
-    @SerialName("cool_enabled") val coolEnabled: Boolean = false,
-    @SerialName("cool_off_temp_f") val coolOffTempF: Int = 0,
-    @SerialName("cool_on_temp_f") val coolOnTempF: Int = 0,
-)
+    val mode: String = "off",
+    @SerialName("target_temp_f") val targetTempF: Int = 68,
+) {
+    val roomMode: RoomMode get() = RoomMode.fromWire(mode)
+}
 
 @Serializable
 data class HouseZone(
     val serial: String,
     val name: String,
     val connected: Boolean = false,
-    val power: Boolean = false,
+    /** What the indoor unit is doing right now: off, heat, cool, auto, dry or vent. */
     val mode: String = "off",
     @SerialName("room_temp_c") val roomTempC: Double? = null,
-    @SerialName("heat_setpoint_c") val heatSetpointC: Double? = null,
-    @SerialName("cool_setpoint_c") val coolSetpointC: Double? = null,
     val settings: HouseZoneSettings = HouseZoneSettings(),
     val sensor: HouseSensor? = null,
     @SerialName("manual_hold_until") val manualHoldUntil: Double? = null,
-    @SerialName("automation_status") val automationStatus: String? = null,
+    /** heating, cooling, idle or off. */
+    val activity: String = "off",
 ) {
-    val activeSetpointC: Double?
-        get() = when (mode) {
-            "heat" -> heatSetpointC
-            "cool" -> coolSetpointC
-            else -> null
-        }
-}
+    /** Fresh air-monitor reading, if the room has one. */
+    val reading: HouseSensorReading?
+        get() = sensor?.takeIf { !it.stale }?.reading
 
-@Serializable
-data class HouseAction(
-    val timestamp: String,
-    @SerialName("zone_serial") val zoneSerial: String = "",
-    @SerialName("zone_name") val zoneName: String? = null,
-    val action: String,
-    @SerialName("setpoint_c") val setpointC: Double? = null,
-    val source: String = "",
-    val reason: String? = null,
-)
+    /** The room's temperature: its air monitor when fresh, else the unit's own coarse reading. */
+    val temperatureC: Double?
+        get() = reading?.tempC ?: roomTempC
+}
 
 @Serializable
 data class HouseLock(

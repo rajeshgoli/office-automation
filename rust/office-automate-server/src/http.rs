@@ -2211,8 +2211,18 @@ async fn house_zone_settings(
         return house_disabled();
     }
     let home = state.home.clone();
-    match tokio::task::spawn_blocking(move || home.update_zone_settings(&serial, payload)).await {
-        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+    let applies_now = payload.mode.is_some() || payload.target_temp_f.is_some();
+    let zone_serial = serial.clone();
+    match tokio::task::spawn_blocking(move || home.update_zone_settings(&zone_serial, payload))
+        .await
+    {
+        Ok(Ok(settings)) => {
+            if applies_now && let Err(error) = state.home.apply_zone_now(&serial).await {
+                tracing::warn!("home zone change failed: {error:#}");
+                return house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"));
+            }
+            Json(json!({"ok": true, "settings": settings})).into_response()
+        }
         Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
         Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }

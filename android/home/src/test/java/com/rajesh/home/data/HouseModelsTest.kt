@@ -18,13 +18,13 @@ class HouseModelsTest {
           "zones": [{
             "serial": "Z1", "name": "Living room", "connected": true, "power": true,
             "mode": "heat", "room_temp_c": 20.0, "heat_setpoint_c": 21.5, "cool_setpoint_c": null,
-            "settings": {"sensor_mac": "AA", "automation_enabled": true, "heat_on_temp_f": 66,
-                         "heat_off_temp_f": 69, "cool_enabled": false, "cool_off_temp_f": 74, "cool_on_temp_f": 77},
+            "settings": {"sensor_mac": "AA", "mode": "heat", "target_temp_f": 70},
             "sensor": {"mac": "AA", "name": "Lite 1", "stale": false, "zone_serial": "Z1",
                        "reading": {"temp_c": 19.4, "humidity": 41.0, "co2_ppm": 612, "pm25": 3,
                                    "pm10": 4, "battery": 100, "received_at": 1765319000.25}},
             "manual_hold_until": 1765320800.5,
-            "automation_status": "Holding: 67.0F inside 66-69F"
+            "automation_status": "Heating: 67.0F below 68.5F",
+            "activity": "heating"
           }],
           "sensors": [{"mac": "AA", "name": "Lite 1", "stale": true, "zone_serial": null, "reading": null}],
           "zones_updated_at": 1765319010.75,
@@ -33,8 +33,8 @@ class HouseModelsTest {
           "recent_actions": [{"timestamp": "2026-12-09 14:25:54", "zone_serial": "front-door-lock",
                               "zone_name": "Front door", "action": "unlock", "setpoint_c": null,
                               "temp_c": null, "source": "manual", "reason": null}],
-          "default_zone_settings": {"sensor_mac": null, "automation_enabled": false, "heat_on_temp_f": 66,
-                                    "heat_off_temp_f": 69, "cool_enabled": false, "cool_off_temp_f": 74, "cool_on_temp_f": 77},
+          "default_zone_settings": {"sensor_mac": null, "mode": "off", "target_temp_f": 68},
+          "band_half_width_f": 1.5, "min_target_temp_f": 55, "max_target_temp_f": 85,
           "lock": {"name": "Front door", "model": "DDL", "locked": true, "state_changed_at": 1765319169,
                    "battery_percent": 30, "online": true, "rssi_dbm": -60, "auto_lock": false,
                    "updated_at": 1765319170.1, "error": null, "allow_unlock": true}
@@ -47,17 +47,39 @@ class HouseModelsTest {
 
         val zone = snapshot.zones.single()
         assertEquals("heat", zone.mode)
-        assertEquals(21.5, zone.activeSetpointC!!, 0.0)
-        assertEquals(66, zone.settings.heatOnTempF)
-        assertEquals(612, zone.sensor!!.reading!!.co2Ppm)
+        assertEquals(RoomMode.Heat, zone.settings.roomMode)
+        assertEquals(70, zone.settings.targetTempF)
+        assertEquals("heating", zone.activity)
+        assertEquals(612, zone.reading!!.co2Ppm)
+        // The fresh monitor reading wins over the unit's own coarse one.
+        assertEquals(19.4, zone.temperatureC!!, 0.0)
         assertEquals(1765320800.5, zone.manualHoldUntil!!, 0.0)
-        assertNull(snapshot.sensors.single().reading)
+        assertEquals(1.5, snapshot.bandHalfWidthF, 0.0)
+        assertEquals(85, snapshot.maxTargetTempF)
 
         val lock = snapshot.lock!!
         assertEquals(true, lock.locked)
         assertEquals(30, lock.batteryPercent)
         assertTrue(lock.allowUnlock)
-        assertEquals("unlock", snapshot.recentActions.single().action)
+    }
+
+    @Test
+    fun staleMonitorFallsBackToTheUnit() {
+        val zone = json.decodeFromString(
+            HouseZone.serializer(),
+            """{"serial": "Z1", "name": "Den", "room_temp_c": 21.0,
+                "sensor": {"mac": "AA", "name": "Lite", "stale": true,
+                           "reading": {"temp_c": 19.0, "received_at": 1.0}}}""",
+        )
+        assertNull(zone.reading)
+        assertEquals(21.0, zone.temperatureC!!, 0.0)
+        assertEquals(RoomMode.Off, zone.settings.roomMode)
+    }
+
+    @Test
+    fun unknownModeReadsAsOff() {
+        assertEquals(RoomMode.Off, RoomMode.fromWire("auto"))
+        assertEquals(RoomMode.Cool, RoomMode.fromWire("cool"))
     }
 
     @Test

@@ -32,19 +32,15 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
     suspend fun snapshot(): HouseSnapshot =
         json.decodeFromString(HouseSnapshot.serializer(), request("house", body = null))
 
-    suspend fun setZoneMode(serial: String, mode: String, setpointC: Double? = null) {
+    /** Sets what a room does; the server acts on it straight away. */
+    suspend fun setRoom(serial: String, mode: RoomMode? = null, targetTempF: Int? = null) {
         post(
-            "house/zones/${encode(serial)}/mode",
+            "house/zones/${encode(serial)}/settings",
             buildJsonObject {
-                put("mode", mode)
-                if (setpointC != null) put("setpoint_c", setpointC)
+                if (mode != null) put("mode", mode.wire)
+                if (targetTempF != null) put("target_temp_f", targetTempF)
             },
         )
-    }
-
-    /** Partial settings update; `sensor_mac: ""` unpairs the monitor. */
-    suspend fun updateZoneSettings(serial: String, update: JsonObject) {
-        post("house/zones/${encode(serial)}/settings", update)
     }
 
     suspend fun resumeZone(serial: String) {
@@ -59,10 +55,6 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
                 put("confirm", unlock)
             },
         )
-    }
-
-    suspend fun renameSensor(mac: String, name: String) {
-        post("house/sensors/${encode(mac)}", buildJsonObject { put("name", name) })
     }
 
     private suspend fun post(path: String, body: JsonObject) {
