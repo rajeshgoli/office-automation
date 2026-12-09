@@ -17,9 +17,11 @@ use tokio::time;
 use crate::{
     config::{AppConfig, QingpingConfig},
     db,
+    home::{HomeState, home_sensor_macs},
     qingping::{
         MAX_QINGPING_PAYLOAD_BYTES, QingpingReading, QingpingState, parse_qingping_payload,
-        qingping_down_topic, qingping_interval_payload, qingping_up_topic,
+        qingping_down_topic, qingping_interval_payload, qingping_realtime_payload,
+        qingping_up_topic,
     },
 };
 
@@ -43,6 +45,15 @@ pub async fn publish_qingping_interval(config: &AppConfig, interval_seconds: i64
         .device_mac
         .as_deref()
         .context("qingping.device_mac is required to publish interval commands")?;
+    publish_qingping_interval_to(config, device_mac, interval_seconds).await
+}
+
+/// Sends the report-interval setting to one monitor, office or home.
+pub async fn publish_qingping_interval_to(
+    config: &AppConfig,
+    device_mac: &str,
+    interval_seconds: i64,
+) -> Result<()> {
     let topic = qingping_down_topic(device_mac);
     let payload = serde_json::to_vec(&qingping_interval_payload(interval_seconds))
         .context("failed to serialize Qingping interval command")?;
@@ -55,6 +66,32 @@ pub async fn publish_qingping_interval(config: &AppConfig, interval_seconds: i64
     )
     .await
     .with_context(|| format!("failed to publish Qingping interval command to {topic}"))?;
+    Ok(())
+}
+
+/// Asks one monitor for live samples every `upload_interval_seconds` for
+/// the next `duration_seconds`.
+pub async fn publish_qingping_realtime_to(
+    config: &AppConfig,
+    device_mac: &str,
+    upload_interval_seconds: u64,
+    duration_seconds: u64,
+) -> Result<()> {
+    let topic = qingping_down_topic(device_mac);
+    let payload = serde_json::to_vec(&qingping_realtime_payload(
+        upload_interval_seconds,
+        duration_seconds,
+    ))
+    .context("failed to serialize Qingping realtime command")?;
+    publish_local_qingping_command(
+        &config.runtime.mqtt_host,
+        config.runtime.mqtt_port,
+        &config.qingping,
+        &topic,
+        payload,
+    )
+    .await
+    .with_context(|| format!("failed to publish Qingping realtime command to {topic}"))?;
     Ok(())
 }
 
@@ -104,6 +141,7 @@ pub fn start_qingping_ingress(
     config: &AppConfig,
     qingping: QingpingState,
     reading_hook: Option<SensorIngressHook>,
+    home: Option<HomeState>,
 ) -> Result<Option<MqttRuntime>> {
     let Some(device_mac) = config.qingping.device_mac.as_deref() else {
         tracing::warn!("Qingping device_mac is not configured; MQTT broker not started");
@@ -115,6 +153,7 @@ pub fn start_qingping_ingress(
         &config.runtime.mqtt_host,
         config.runtime.mqtt_port,
         &config.qingping,
+        &home_sensor_macs(&config.home),
     )?;
     let database_path = config.runtime.database_path.clone();
     let configured_mac = device_mac.to_string();
@@ -128,6 +167,25 @@ pub fn start_qingping_ingress(
     link_tx
         .subscribe(topic.clone())
         .with_context(|| format!("failed to subscribe to {topic}"))?;
+    let home_topics: HashMap<String, String> = home
+        .as_ref()
+        .map(|home| {
+            home.sensor_macs()
+                .into_iter()
+                .map(|mac| (qingping_up_topic(&mac), mac))
+                .collect()
+        })
+        .unwrap_or_default();
+    for home_topic in home_topics.keys() {
+        link_tx
+            .subscribe(home_topic.clone())
+            .with_context(|| format!("failed to subscribe to {home_topic}"))?;
+    }
+    let home_ingress = home.map(|home| HomeIngress {
+        home,
+        topics: home_topics,
+        guards: Mutex::new(HashMap::new()),
+    });
 
     let ingest_thread = thread::Builder::new()
         .name("qingping-mqtt-ingest".to_string())
@@ -142,6 +200,7 @@ pub fn start_qingping_ingress(
                 guard,
                 reading_hook,
                 office_trusted,
+                home_ingress,
             );
         })
         .context("failed to spawn Qingping MQTT ingest thread")?;
@@ -170,11 +229,15 @@ fn ingest_loop(
     guard: Arc<Mutex<QingpingIngressGuard>>,
     reading_hook: Option<SensorIngressHook>,
     office_trusted: bool,
+    home: Option<HomeIngress>,
 ) {
     loop {
         match link_rx.recv() {
             Ok(Some(Notification::Forward(forward))) => {
                 if forward.publish.topic.as_ref() != topic.as_bytes() {
+                    if let Some(home) = home.as_ref() {
+                        home.handle(&forward.publish.topic, &forward.publish.payload);
+                    }
                     continue;
                 }
                 handle_qingping_publish(
@@ -234,6 +297,47 @@ fn handle_qingping_publish(
         }
         Err(error) => {
             tracing::warn!("failed to parse Qingping MQTT payload: {error}");
+        }
+    }
+}
+
+/// Home monitors share the broker but never feed the office's state, its
+/// sensor_readings table or its ERV policy.
+struct HomeIngress {
+    home: HomeState,
+    /// Up topic -> normalized MAC.
+    topics: HashMap<String, String>,
+    guards: Mutex<HashMap<String, QingpingIngressGuard>>,
+}
+
+impl HomeIngress {
+    fn handle(&self, topic: &[u8], payload: &[u8]) {
+        let Some(mac) = std::str::from_utf8(topic)
+            .ok()
+            .and_then(|topic| self.topics.get(topic))
+        else {
+            return;
+        };
+        let reading = match parse_qingping_payload(payload, mac) {
+            Ok(Some(reading)) => reading,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!("failed to parse home Qingping payload: {error}");
+                return;
+            }
+        };
+        let accepted = self
+            .guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(mac.clone())
+            .or_default()
+            .accept(&reading);
+        match accepted {
+            Ok(()) => self.home.apply_reading(&reading),
+            // These monitors stream every few seconds until their interval is
+            // set, so a rate-limited reading is routine, not a warning.
+            Err(error) => tracing::debug!("skipped home Qingping reading: {error}"),
         }
     }
 }
@@ -322,6 +426,7 @@ pub(crate) fn build_broker_config(
     host: &str,
     port: u16,
     qingping: &QingpingConfig,
+    home_macs: &[String],
 ) -> Result<BrokerConfig> {
     let listen = resolve_listen_address(host, port)?;
     let up_topic = qingping
@@ -334,6 +439,11 @@ pub(crate) fn build_broker_config(
         .as_deref()
         .map(qingping_down_topic)
         .unwrap_or_else(|| "qingping/unconfigured/down".to_string());
+    let mut filters = vec![up_topic, down_topic];
+    for mac in home_macs {
+        filters.push(qingping_up_topic(mac));
+        filters.push(qingping_down_topic(mac));
+    }
     let auth = qingping_mqtt_auth(qingping)?;
     let mut v4 = HashMap::new();
     v4.insert(
@@ -357,12 +467,13 @@ pub(crate) fn build_broker_config(
     Ok(BrokerConfig {
         id: 0,
         router: RouterConfig {
-            max_connections: 8,
+            // Each monitor, the internal link and command publishers.
+            max_connections: 8 + 2 * home_macs.len(),
             max_outgoing_packet_count: 200,
             max_segment_size: 1024 * 1024,
             max_segment_count: 10,
             custom_segment: None,
-            initialized_filters: Some(vec![up_topic, down_topic]),
+            initialized_filters: Some(filters),
             shared_subscriptions_strategy: rumqttd::Strategy::RoundRobin,
         },
         v4: Some(v4),
@@ -416,12 +527,33 @@ mod tests {
     use crate::qingping::{normalize_device_mac, qingping_up_topic};
 
     #[test]
+    fn broker_config_registers_home_monitor_topics() {
+        let qingping = QingpingConfig {
+            device_mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
+            ..QingpingConfig::default()
+        };
+        let home = ["112233445566".to_string(), "665544332211".to_string()];
+        let config =
+            build_broker_config("127.0.0.1", 2883, &qingping, &home).expect("broker config");
+        let filters = config.router.initialized_filters.expect("filters");
+        for topic in [
+            "qingping/AABBCCDDEEFF/up",
+            "qingping/112233445566/up",
+            "qingping/112233445566/down",
+            "qingping/665544332211/up",
+        ] {
+            assert!(filters.iter().any(|filter| filter == topic), "{topic}");
+        }
+        assert_eq!(config.router.max_connections, 12);
+    }
+
+    #[test]
     fn broker_config_uses_configured_listener() {
         let qingping = QingpingConfig {
             device_mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
             ..QingpingConfig::default()
         };
-        let config = build_broker_config("127.0.0.1", 2883, &qingping).expect("broker config");
+        let config = build_broker_config("127.0.0.1", 2883, &qingping, &[]).expect("broker config");
         let v4 = config.v4.expect("v4 config");
         let server = v4.get("qingping").expect("qingping server");
 
@@ -512,7 +644,7 @@ mod tests {
             ..QingpingConfig::default()
         };
 
-        let error = build_broker_config("127.0.0.1", 2883, &qingping)
+        let error = build_broker_config("127.0.0.1", 2883, &qingping, &[])
             .expect_err("partial auth should fail");
 
         assert!(error.to_string().contains("requires both"));

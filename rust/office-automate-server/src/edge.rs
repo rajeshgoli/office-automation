@@ -248,6 +248,9 @@ fn router_from_state(state: EdgeState) -> Router {
             get(forward_get).post(forward_post),
         )
         .route("/qingping/interval", post(forward_post))
+        .route("/house", get(forward_get))
+        .route("/house/zones/{serial}/{action}", post(forward_post))
+        .route("/house/sensors/{mac}", post(forward_post))
         .route("/history", get(forward_get))
         .route("/history/sessions", get(forward_get))
         .route("/history/co2-ohlc", get(forward_get))
@@ -746,8 +749,10 @@ fn is_allowed_controller_route(method: &Method, path: &str) -> bool {
         | (&Method::GET, "/history/leverage")
         | (&Method::GET, "/history/project-leverage")
         | (&Method::GET, "/hvac/temperature-bands")
-        | (&Method::GET, "/apk") => true,
+        | (&Method::GET, "/apk")
+        | (&Method::GET, "/house") => true,
         (&Method::GET, path) if path.starts_with("/apps/") => true,
+        (&Method::POST, path) if is_house_control_route(path) => true,
         (&Method::POST, "/occupancy")
         | (&Method::POST, "/presence")
         | (&Method::POST, "/erv")
@@ -758,17 +763,38 @@ fn is_allowed_controller_route(method: &Method, path: &str) -> bool {
     }
 }
 
+/// `/house/zones/{serial}/{mode|settings|resume}` and `/house/sensors/{mac}`,
+/// with a single plain path segment for the id.
+fn is_house_control_route(path: &str) -> bool {
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && segment.len() <= 64
+            && segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == ':')
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    match segments.as_slice() {
+        ["", "house", "zones", serial, action] => {
+            plain(serial) && matches!(*action, "mode" | "settings" | "resume")
+        }
+        ["", "house", "sensors", mac] => plain(mac),
+        _ => false,
+    }
+}
+
 fn is_control_route(method: &Method, path: &str) -> bool {
     *method == Method::POST
-        && matches!(
-            path,
-            "/occupancy"
-                | "/presence"
-                | "/erv"
-                | "/hvac"
-                | "/hvac/temperature-bands"
-                | "/qingping/interval"
-        )
+        && (is_house_control_route(path)
+            || matches!(
+                path,
+                "/occupancy"
+                    | "/presence"
+                    | "/erv"
+                    | "/hvac"
+                    | "/hvac/temperature-bands"
+                    | "/qingping/interval"
+            ))
 }
 
 fn rate_limit_actor(remote_addr: Option<SocketAddr>, email: &str, path: &str) -> String {
@@ -1293,6 +1319,27 @@ qingping:
             "/deploy/office-climate"
         ));
         assert!(!is_allowed_controller_route(&Method::GET, "/admin/secrets"));
+        assert!(is_allowed_controller_route(&Method::GET, "/house"));
+        assert!(is_allowed_controller_route(
+            &Method::POST,
+            "/house/zones/SERIAL123/mode"
+        ));
+        assert!(is_allowed_controller_route(
+            &Method::POST,
+            "/house/sensors/AABBCCDDEEFF"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::POST,
+            "/house/zones/SERIAL123/delete"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::POST,
+            "/house/zones/../mode"
+        ));
+        assert!(is_control_route(
+            &Method::POST,
+            "/house/zones/SERIAL123/settings"
+        ));
     }
 
     #[tokio::test]

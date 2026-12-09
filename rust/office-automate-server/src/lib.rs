@@ -9,6 +9,7 @@ pub mod db;
 pub mod device;
 pub mod edge;
 pub mod erv;
+pub mod home;
 pub mod http;
 pub mod hvac;
 pub mod lan;

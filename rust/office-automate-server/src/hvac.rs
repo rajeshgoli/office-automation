@@ -577,6 +577,33 @@ struct KumoClient {
 }
 
 impl KumoClient {
+    /// A client for account-wide calls (the home site's zones). Unlike
+    /// [`KumoClient::new`] it does not need the office device serial.
+    fn for_account(config: &MitsubishiConfig) -> Result<Self> {
+        let username = config
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("Mitsubishi Kumo username is not configured"))?;
+        let password = config
+            .password
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("Mitsubishi Kumo password is not configured"))?;
+        let http = Client::builder()
+            .timeout(Duration::from_secs(config.status_timeout_seconds.max(1)))
+            .build()
+            .context("failed to build Kumo HTTP client")?;
+        Ok(Self {
+            http,
+            base_url: config.base_url.trim_end_matches('/').to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+            device_serial: config.device_serial.clone().unwrap_or_default(),
+        })
+    }
+
     fn new(config: &MitsubishiConfig) -> Result<Self> {
         if !config.is_configured() {
             bail!("Mitsubishi Kumo config is incomplete");
@@ -781,8 +808,40 @@ impl KumoClient {
             }
         }
 
+        self.send_command_to(&self.device_serial, commands).await
+    }
+
+    /// Zones of the Kumo site named `site_name` (case-insensitive).
+    async fn site_zones(&self, site_name: &str) -> Result<Vec<Value>> {
+        let sites = self.get_json("/v3/sites").await?;
+        let Some(sites) = sites.as_array() else {
+            bail!("Kumo sites response is not an array");
+        };
+        let wanted = site_name.trim();
+        let site_id = sites
+            .iter()
+            .find(|site| {
+                site.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(wanted))
+            })
+            .and_then(|site| site.get("id").and_then(Value::as_str))
+            .ok_or_else(|| anyhow!("Kumo site {wanted:?} not found"))?
+            .to_string();
+        let zones = self.get_json(&format!("/v3/sites/{site_id}/zones")).await?;
+        match zones {
+            Value::Array(zones) => Ok(zones),
+            _ => bail!("Kumo zones response for site {wanted:?} is not an array"),
+        }
+    }
+
+    async fn send_command_to(
+        &self,
+        device_serial: &str,
+        commands: serde_json::Map<String, Value>,
+    ) -> Result<Value> {
         let body = json!({
-            "deviceSerial": self.device_serial,
+            "deviceSerial": device_serial,
             "commands": commands,
         });
         let response = self
@@ -861,6 +920,44 @@ fn kumo_headers() -> header::HeaderMap {
     );
     headers.insert("X-App-Platform", header::HeaderValue::from_static("ios"));
     headers
+}
+
+/// Raw zone objects of the named Kumo site. Shares the process-wide token
+/// cache with the office client, so it costs no extra logins.
+pub(crate) async fn read_kumo_site_zones(
+    config: &MitsubishiConfig,
+    site_name: &str,
+) -> Result<Vec<Value>> {
+    KumoClient::for_account(config)?.site_zones(site_name).await
+}
+
+/// Sends a mode command to any adapter on the account, by serial.
+pub(crate) async fn send_kumo_zone_command(
+    config: &MitsubishiConfig,
+    device_serial: &str,
+    command: HvacModeCommand,
+) -> Result<()> {
+    let mut commands = serde_json::Map::new();
+    commands.insert(
+        "operationMode".to_string(),
+        Value::String(command.mode.as_str().to_string()),
+    );
+    if let Some(heat_setpoint_c) = command.heat_setpoint_c.or(match command.mode {
+        HvacControlMode::Heat => command.setpoint_c,
+        _ => None,
+    }) {
+        commands.insert("spHeat".to_string(), json!(heat_setpoint_c));
+    }
+    if let Some(cool_setpoint_c) = command.cool_setpoint_c.or(match command.mode {
+        HvacControlMode::Cool => command.setpoint_c,
+        _ => None,
+    }) {
+        commands.insert("spCool".to_string(), json!(cool_setpoint_c));
+    }
+    KumoClient::for_account(config)?
+        .send_command_to(device_serial, commands)
+        .await?;
+    Ok(())
 }
 
 pub fn parse_kumo_adapter_status(adapter: &Value) -> Result<HvacDeviceStatus> {
@@ -1039,6 +1136,7 @@ mod tests {
             room_mode: crate::config::RoomModeConfig::default(),
             presence: crate::config::PresenceConfig::default(),
             qingping: crate::config::QingpingConfig::default(),
+            home: crate::config::HomeConfig::default(),
             yolink: crate::config::YoLinkConfig::default(),
             artifacts: crate::config::ArtifactConfig::default(),
             cloudflare_access: crate::config::CloudflareAccessConfig::default(),

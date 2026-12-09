@@ -13,6 +13,7 @@ pub struct AppConfig {
     pub room_mode: RoomModeConfig,
     pub presence: PresenceConfig,
     pub qingping: QingpingConfig,
+    pub home: HomeConfig,
     pub yolink: YoLinkConfig,
     pub artifacts: ArtifactConfig,
     pub cloudflare_access: CloudflareAccessConfig,
@@ -151,6 +152,68 @@ impl Default for QingpingConfig {
             report_interval: 60,
         }
     }
+}
+
+/// The house: Qingping monitors on the shared MQTT broker and the zones of a
+/// second Kumo site on the office account. Zone pairing, bands and the
+/// per-zone automation switch live in the database (edited from the Home tab);
+/// this only names the devices and the timing.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeConfig {
+    pub enabled: bool,
+    /// Master switch for automated zone writes. A zone also has to be paired
+    /// and switched on in the Home tab.
+    pub active_control_enabled: bool,
+    /// Kumo site that holds the house zones, matched case-insensitively.
+    pub kumo_site_name: String,
+    pub poll_interval_seconds: u64,
+    /// A reading older than this does not drive a zone.
+    pub sensor_stale_seconds: u64,
+    /// Report interval pushed to the home monitors at startup.
+    pub sensor_report_interval_seconds: i64,
+    /// The Air Monitor Lite uploads one sample per 15 minutes whatever its
+    /// report interval says. A realtime request (MQTT type 12) makes it send
+    /// one every this many seconds instead. 0 turns it off.
+    pub sensor_realtime_interval_seconds: u64,
+    /// How often the realtime request is renewed. Each request asks for three
+    /// times this, so one missed renewal does not stop the stream.
+    pub sensor_realtime_renew_seconds: u64,
+    /// Store at most one reading per monitor per this many seconds.
+    pub sensor_store_interval_seconds: u64,
+    /// How long automation leaves a zone alone after it is changed by hand,
+    /// from the Home tab or from the Kumo app.
+    pub manual_hold_minutes: u64,
+    /// Minimum time between two automated writes to the same zone.
+    pub min_action_interval_seconds: u64,
+    pub sensors: Vec<HomeSensorConfig>,
+}
+
+impl Default for HomeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active_control_enabled: false,
+            kumo_site_name: "Home".to_string(),
+            poll_interval_seconds: 60,
+            sensor_stale_seconds: 10 * 60,
+            sensor_report_interval_seconds: 60,
+            sensor_realtime_interval_seconds: 60,
+            sensor_realtime_renew_seconds: 5 * 60,
+            sensor_store_interval_seconds: 60,
+            manual_hold_minutes: 120,
+            min_action_interval_seconds: 10 * 60,
+            sensors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeSensorConfig {
+    pub mac: String,
+    /// Default label; the Home tab can rename it.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
@@ -686,6 +749,7 @@ struct FileConfig {
     room_mode: RoomModeConfig,
     presence: PresenceConfig,
     qingping: QingpingConfig,
+    home: HomeConfig,
     yolink: YoLinkConfig,
     artifacts: ArtifactConfig,
     cloudflare_access: CloudflareAccessConfig,
@@ -1125,6 +1189,7 @@ impl AppConfig {
             room_mode: file_config.room_mode,
             presence: file_config.presence,
             qingping: file_config.qingping,
+            home: file_config.home,
             yolink: file_config.yolink,
             artifacts: file_config.artifacts,
             cloudflare_access: file_config.cloudflare_access,

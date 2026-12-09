@@ -95,6 +95,17 @@ pub fn qingping_down_topic(device_mac: &str) -> String {
     format!("qingping/{}/down", normalize_device_mac(device_mac))
 }
 
+/// Asks a monitor to upload a live sample every `upload_interval_seconds`
+/// for the next `duration_seconds`. The protocol takes both as strings.
+pub fn qingping_realtime_payload(upload_interval_seconds: u64, duration_seconds: u64) -> Value {
+    json!({
+        "id": 1,
+        "type": "12",
+        "up_itvl": upload_interval_seconds.to_string(),
+        "duration": duration_seconds.to_string(),
+    })
+}
+
 pub fn qingping_interval_payload(interval_seconds: i64) -> Value {
     json!({
         "id": 1,
@@ -166,7 +177,13 @@ pub fn parse_qingping_payload(
 
 fn sensor_data(value: &Value) -> Option<&Value> {
     if let Some(local_sensor_data) = value.get("sensorData").and_then(Value::as_array) {
-        return local_sensor_data.first();
+        // A batch upload can carry several samples; the newest one is the
+        // current reading. Entries without a timestamp keep their order.
+        return local_sensor_data
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, entry)| (sample_timestamp(entry).unwrap_or(i64::MIN), *index))
+            .map(|(_, entry)| entry);
     }
 
     let is_cloud_sensor_payload = value
@@ -177,6 +194,22 @@ fn sensor_data(value: &Value) -> Option<&Value> {
     } else {
         None
     }
+}
+
+fn sample_timestamp(entry: &Value) -> Option<i64> {
+    nested_value(entry, "timestamp").and_then(Value::as_i64)
+}
+
+/// Unix seconds of the sample a payload's reading came from, if it says.
+pub fn payload_sample_timestamp(raw: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    sample_timestamp(sensor_data(&value)?)
+}
+
+/// Battery percentage of the sample a payload's reading came from.
+pub fn payload_battery(raw: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    nested_i64(sensor_data(&value)?, "battery")
 }
 
 fn nested_value<'a>(sensor_data: &'a Value, name: &str) -> Option<&'a Value> {
@@ -238,6 +271,24 @@ fn validate_optional_i64(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_payload_uses_the_newest_sample() {
+        let payload = br#"{
+            "type": "17",
+            "mac": "AABBCCDDEEFF",
+            "sensorData": [
+                {"timestamp": {"value": 1000}, "temperature": {"value": 19.0}, "battery": {"value": 90}},
+                {"timestamp": {"value": 1060}, "temperature": {"value": 19.5}, "battery": {"value": 89}}
+            ]
+        }"#;
+        let reading = parse_qingping_payload(payload, "AABBCCDDEEFF")
+            .expect("parse")
+            .expect("reading");
+        assert_eq!(reading.temp_c, Some(19.5));
+        assert_eq!(payload_sample_timestamp(&reading.raw_data), Some(1060));
+        assert_eq!(payload_battery(&reading.raw_data), Some(89));
+    }
 
     #[test]
     fn parses_local_sensor_data_payload() {
@@ -482,5 +533,30 @@ mod tests {
         assert_eq!(payload["setting"]["collect_interval"], 30);
         assert_eq!(payload["setting"]["co2_sampling_interval"], 30);
         assert_eq!(payload["setting"]["pm_sampling_interval"], 30);
+    }
+
+    #[test]
+    fn realtime_command_sends_interval_and_duration_as_strings() {
+        let payload = qingping_realtime_payload(60, 900);
+
+        assert_eq!(payload["type"], "12");
+        assert_eq!(payload["up_itvl"], "60");
+        assert_eq!(payload["duration"], "900");
+    }
+
+    #[test]
+    fn air_monitor_lite_batch_sample_time_is_its_own_timestamp() {
+        // Shape of a live Air Monitor Lite upload: sampled on the quarter
+        // hour, sent minutes later.
+        let payload = br#"{"type":"17","id":891,"need_ack":1,"mac":"AABBCCDDEEFF","timestamp":1796847171,"sensorData":[{"timestamp":{"value":1796846400},"temperature":{"value":20.18},"humidity":{"value":56.51},"co2":{"value":738},"pm25":{"value":8},"pm10":{"value":8},"battery":{"value":96}}]}"#;
+        let reading = parse_qingping_payload(payload, "AABBCCDDEEFF")
+            .expect("parse")
+            .expect("reading");
+        assert_eq!(reading.co2_ppm, Some(738));
+        assert_eq!(
+            payload_sample_timestamp(&reading.raw_data),
+            Some(1796846400)
+        );
+        assert_eq!(payload_battery(&reading.raw_data), Some(96));
     }
 }

@@ -182,6 +182,32 @@ pub fn migrate_database(database_path: &Path) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_device_registration_audit_device_id ON device_registration_audit(device_id);
             CREATE INDEX IF NOT EXISTS idx_device_registration_audit_event ON device_registration_audit(event);
 
+            CREATE TABLE IF NOT EXISTS home_sensor_readings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp DATETIME NOT NULL,
+                mac TEXT NOT NULL,
+                temp_c REAL,
+                humidity REAL,
+                co2_ppm INTEGER,
+                pm25 INTEGER,
+                pm10 INTEGER,
+                battery INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_home_sensor_mac_timestamp ON home_sensor_readings(mac, timestamp);
+
+            CREATE TABLE IF NOT EXISTS home_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp DATETIME NOT NULL,
+                zone_serial TEXT NOT NULL,
+                zone_name TEXT,
+                action TEXT NOT NULL,
+                setpoint_c REAL,
+                temp_c REAL,
+                source TEXT NOT NULL,
+                reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_home_actions_timestamp ON home_actions(timestamp);
+
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1003,6 +1029,118 @@ pub fn log_device_event(
         .context("failed to insert device event")?;
 
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HomeSensorRow {
+    pub mac: String,
+    pub temp_c: Option<f64>,
+    pub humidity: Option<f64>,
+    pub co2_ppm: Option<i64>,
+    pub pm25: Option<i64>,
+    pub pm10: Option<i64>,
+    pub battery: Option<i64>,
+    /// Unix seconds the sample was measured, which for a batch upload can be
+    /// minutes before it arrived.
+    pub sampled_at: f64,
+}
+
+pub fn insert_home_sensor_reading(database_path: &Path, row: &HomeSensorRow) -> Result<()> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    let timestamp = chrono::DateTime::from_timestamp_millis((row.sampled_at * 1_000.0) as i64)
+        .map(|sampled| sampled.with_timezone(&chrono::Local))
+        .unwrap_or_else(chrono::Local::now)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    connection
+        .execute(
+            r#"
+            INSERT INTO home_sensor_readings
+                (timestamp, mac, temp_c, humidity, co2_ppm, pm25, pm10, battery)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            params![
+                timestamp,
+                row.mac,
+                row.temp_c,
+                row.humidity,
+                row.co2_ppm,
+                row.pm25,
+                row.pm10,
+                row.battery
+            ],
+        )
+        .context("failed to insert home sensor reading")?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HomeActionRow {
+    pub timestamp: String,
+    pub zone_serial: String,
+    pub zone_name: Option<String>,
+    pub action: String,
+    pub setpoint_c: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub source: String,
+    pub reason: Option<String>,
+}
+
+pub fn insert_home_action(database_path: &Path, row: &HomeActionRow) -> Result<()> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    connection
+        .execute(
+            r#"
+            INSERT INTO home_actions
+                (timestamp, zone_serial, zone_name, action, setpoint_c, temp_c, source, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            params![
+                row.timestamp,
+                row.zone_serial,
+                row.zone_name,
+                row.action,
+                row.setpoint_c,
+                row.temp_c,
+                row.source,
+                row.reason
+            ],
+        )
+        .context("failed to insert home action")?;
+    Ok(())
+}
+
+pub fn recent_home_actions(database_path: &Path, limit: usize) -> Result<Vec<HomeActionRow>> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    let mut statement = connection
+        .prepare(
+            r#"
+            SELECT timestamp, zone_serial, zone_name, action, setpoint_c, temp_c, source, reason
+            FROM home_actions
+            ORDER BY id DESC
+            LIMIT ?
+            "#,
+        )
+        .context("failed to prepare home actions query")?;
+    let rows = statement
+        .query_map(params![limit as i64], |row| {
+            Ok(HomeActionRow {
+                timestamp: row.get(0)?,
+                zone_serial: row.get(1)?,
+                zone_name: row.get(2)?,
+                action: row.get(3)?,
+                setpoint_c: row.get(4)?,
+                temp_c: row.get(5)?,
+                source: row.get(6)?,
+                reason: row.get(7)?,
+            })
+        })
+        .context("failed to query home actions")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read home actions")
 }
 
 pub fn log_climate_action(
@@ -2716,6 +2854,42 @@ mod tests {
         );
         assert_eq!(normalize_project_name("fractal-quant-algo"), "fractal");
         assert_eq!(normalize_project_name("fractal-algo-rust"), "fractal");
+    }
+
+    #[test]
+    fn home_sensor_reading_is_stored_at_its_sample_time() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("office_climate.db");
+        migrate_database(&db_path).expect("migration");
+        let sampled_at = 1_796_846_400.0;
+
+        insert_home_sensor_reading(
+            &db_path,
+            &HomeSensorRow {
+                mac: "AABBCCDDEEFF".to_string(),
+                temp_c: Some(20.18),
+                humidity: None,
+                co2_ppm: Some(738),
+                pm25: None,
+                pm10: None,
+                battery: Some(96),
+                sampled_at,
+            },
+        )
+        .expect("insert");
+
+        let stored: String = Connection::open(&db_path)
+            .expect("open")
+            .query_row("SELECT timestamp FROM home_sensor_readings", [], |row| {
+                row.get(0)
+            })
+            .expect("query");
+        let expected = chrono::DateTime::from_timestamp(sampled_at as i64, 0)
+            .expect("timestamp")
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(stored, expected);
     }
 
     #[test]

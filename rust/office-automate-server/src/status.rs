@@ -366,6 +366,7 @@ mod tests {
                 report_interval: 45,
                 ..QingpingConfig::default()
             },
+            home: crate::config::HomeConfig::default(),
             yolink: YoLinkConfig::default(),
             artifacts: crate::config::ArtifactConfig::default(),
             cloudflare_access: crate::config::CloudflareAccessConfig::default(),

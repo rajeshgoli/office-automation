@@ -3048,6 +3048,7 @@ mod tests {
             room_mode: crate::config::RoomModeConfig::default(),
             presence: crate::config::PresenceConfig::default(),
             qingping: QingpingConfig::default(),
+            home: crate::config::HomeConfig::default(),
             yolink: YoLinkConfig::default(),
             artifacts: crate::config::ArtifactConfig::default(),
             cloudflare_access: crate::config::CloudflareAccessConfig::default(),
