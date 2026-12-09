@@ -1,7 +1,6 @@
 package com.rajesh.officeclimate.data.remote
 
 import com.rajesh.officeclimate.data.model.ApiStatus
-import com.rajesh.officeclimate.data.model.AppArtifactMetadata
 import com.rajesh.officeclimate.data.model.BrowserLoginStartResponse
 import com.rajesh.officeclimate.data.model.DailyStatsResponse
 import com.rajesh.officeclimate.data.model.DeviceFlowPollRequest
@@ -25,9 +24,6 @@ import retrofit2.http.Query
 interface ApiService {
     @GET("status")
     suspend fun getStatus(): ApiStatus
-
-    @GET("apps/office-climate/meta.json")
-    suspend fun getAppArtifactMetadata(): AppArtifactMetadata
 
     @GET("auth/login")
     suspend fun startBrowserLogin(@Query("platform") platform: String = "android"): BrowserLoginStartResponse

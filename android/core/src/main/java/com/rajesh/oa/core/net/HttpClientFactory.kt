@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.data.remote
+package com.rajesh.oa.core.net
 
 import android.util.Log
 import android.util.Base64
@@ -24,7 +24,7 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
 class HttpClientFactory(
-    private val settingsRepository: com.rajesh.officeclimate.data.repository.SettingsRepository,
+    private val settingsRepository: com.rajesh.oa.core.data.SettingsRepository,
 ) {
     suspend fun create(
         includeLogging: Boolean = false,

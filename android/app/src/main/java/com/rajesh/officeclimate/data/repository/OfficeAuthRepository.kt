@@ -1,11 +1,12 @@
 package com.rajesh.officeclimate.data.repository
 
+import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.officeclimate.data.model.BrowserLoginStartResponse
 import com.rajesh.officeclimate.data.model.DeviceFlowPollRequest
 import com.rajesh.officeclimate.data.model.DeviceFlowPollResponse
 import com.rajesh.officeclimate.data.model.DeviceFlowStartResponse
 import com.rajesh.officeclimate.data.remote.ApiService
-import com.rajesh.officeclimate.data.remote.HttpClientFactory
+import com.rajesh.oa.core.net.HttpClientFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType

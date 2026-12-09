@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.data.repository
+package com.rajesh.oa.core.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
@@ -7,7 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.rajesh.officeclimate.util.Defaults
+import com.rajesh.oa.core.CoreDefaults
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
@@ -33,7 +33,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val serverUrl: Flow<String> = context.dataStore.data.map { prefs ->
-        prefs[Keys.SERVER_URL] ?: Defaults.SERVER_URL
+        prefs[Keys.SERVER_URL] ?: CoreDefaults.SERVER_URL
     }
 
     val deviceCertificateAlias: Flow<String> = context.dataStore.data.map { prefs ->

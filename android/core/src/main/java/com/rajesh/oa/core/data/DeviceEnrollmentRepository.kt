@@ -1,8 +1,8 @@
-package com.rajesh.officeclimate.data.repository
+package com.rajesh.oa.core.data
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import com.rajesh.officeclimate.data.remote.HttpClientFactory
+import com.rajesh.oa.core.net.HttpClientFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName

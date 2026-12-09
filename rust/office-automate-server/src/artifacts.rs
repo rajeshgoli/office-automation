@@ -475,16 +475,16 @@ impl ArtifactStore {
     }
 
     async fn verify_upload(&self, app: &str, apk_path: &Path) -> Result<Option<String>> {
-        let expected = match app {
-            "office-climate" => self
-                .inner
+        let expected = if pins_release_signing_cert(app) {
+            self.inner
                 .upload_policy
                 .expected_office_climate_signing_cert_sha256
                 .as_deref()
                 .map(normalize_cert_digest)
                 .transpose()
-                .context("invalid expected office-climate signing certificate SHA-256")?,
-            _ => None,
+                .context("invalid expected release signing certificate SHA-256")?
+        } else {
+            None
         };
         let Some(expected) = expected else {
             return Ok(None);
@@ -719,6 +719,13 @@ impl IntoResponse for ArtifactError {
     }
 }
 
+/// Apps built from this repo's Android project and signed with its release
+/// keystore: the office app and the house app. Their uploads must carry the
+/// pinned release certificate.
+pub fn pins_release_signing_cert(app: &str) -> bool {
+    matches!(app, "office-climate" | "home")
+}
+
 pub fn is_valid_app_name(app: &str) -> bool {
     let mut chars = app.chars();
     let Some(first) = chars.next() else {
@@ -924,6 +931,13 @@ mod tests {
             .expect_err("metadata should reject mismatched digest");
 
         assert!(error.to_string().contains("artifact hash prefix"));
+    }
+
+    #[test]
+    fn release_signing_cert_is_pinned_for_both_repo_apps() {
+        assert!(pins_release_signing_cert("office-climate"));
+        assert!(pins_release_signing_cert("home"));
+        assert!(!pins_release_signing_cert("demo"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.rajesh.officeclimate.data.model.ApiStatus
-import com.rajesh.officeclimate.ui.theme.*
+import com.rajesh.oa.core.ui.theme.*
 
 private fun ervDisplayLabel(speed: String?): String = when (speed) {
     "quiet" -> "QUIET"

@@ -14,10 +14,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rajesh.officeclimate.ui.theme.Border
-import com.rajesh.officeclimate.ui.theme.Surface
-import com.rajesh.officeclimate.ui.theme.TextPrimary
-import com.rajesh.officeclimate.ui.theme.TextSecondary
+import com.rajesh.oa.core.ui.theme.Border
+import com.rajesh.oa.core.ui.theme.Surface
+import com.rajesh.oa.core.ui.theme.TextPrimary
+import com.rajesh.oa.core.ui.theme.TextSecondary
 
 @Composable
 fun VitalTile(

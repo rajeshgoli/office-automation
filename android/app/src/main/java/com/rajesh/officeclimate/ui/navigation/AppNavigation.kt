@@ -33,14 +33,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.rajesh.officeclimate.data.repository.SettingsRepository
+import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.officeclimate.ui.dashboard.DashboardScreen
 import com.rajesh.officeclimate.ui.history.HistoryScreen
 import com.rajesh.officeclimate.ui.productivity.ProductivityScreen
 import com.rajesh.officeclimate.ui.projects.ProjectsScreen
-import com.rajesh.officeclimate.ui.settings.SettingsScreen
-import com.rajesh.officeclimate.ui.settings.SettingsViewModel
-import com.rajesh.officeclimate.ui.theme.*
+import com.rajesh.oa.core.ui.enroll.EnrollScreen
+import com.rajesh.oa.core.ui.enroll.EnrollViewModel
+import com.rajesh.oa.core.ui.theme.*
 
 object Routes {
     const val SETTINGS = "settings"
@@ -154,15 +154,16 @@ fun AppNavigation(authCallbackCount: Int = 0) {
             modifier = Modifier.padding(innerPadding),
         ) {
             composable(Routes.SETTINGS) {
-                val settingsViewModel: SettingsViewModel = viewModel()
+                val enrollViewModel: EnrollViewModel = viewModel()
 
-                SettingsScreen(
+                EnrollScreen(
+                    title = "Office",
                     onNavigateToDashboard = {
                         navController.navigate(Routes.DASHBOARD) {
                             popUpTo(Routes.SETTINGS) { inclusive = true }
                         }
                     },
-                    viewModel = settingsViewModel,
+                    viewModel = enrollViewModel,
                 )
             }
             composable(Routes.DASHBOARD) {

@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.ui.theme
+package com.rajesh.oa.core.ui.theme
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -20,7 +20,7 @@ private val DarkColorScheme = darkColorScheme(
 )
 
 @Composable
-fun OfficeClimateTheme(content: @Composable () -> Unit) {
+fun OaTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = DarkColorScheme,
         typography = Typography,

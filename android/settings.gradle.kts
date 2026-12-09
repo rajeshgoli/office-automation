@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OfficeClimate"
-include(":app")
+include(":app", ":core", ":home")

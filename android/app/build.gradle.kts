@@ -41,8 +41,8 @@ android {
         applicationId = "com.rajesh.officeclimate"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
         buildConfigField("String", "APK_HASH", "\"$officeClimateBuildHash\"")
     }
 
@@ -100,6 +100,8 @@ tasks.configureEach {
 }
 
 dependencies {
+    implementation(project(":core"))
+
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
     implementation("androidx.compose.material3:material3")

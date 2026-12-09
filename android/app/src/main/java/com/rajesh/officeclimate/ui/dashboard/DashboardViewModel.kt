@@ -7,20 +7,16 @@ import androidx.lifecycle.viewModelScope
 import com.rajesh.officeclimate.data.model.AppNotification
 import com.rajesh.officeclimate.data.model.ApiStatus
 import com.rajesh.officeclimate.data.model.TemperatureBands
-import com.rajesh.officeclimate.data.repository.AppUpdateRepository
-import com.rajesh.officeclimate.data.repository.AvailableAppUpdate
+import com.rajesh.oa.core.data.SettingsRepository
+import com.rajesh.oa.core.ui.update.AppUpdateController
+import com.rajesh.oa.core.ui.update.UpdateBannerUiState
+import com.rajesh.oa.core.update.AppUpdateRepository
+import com.rajesh.officeclimate.BuildConfig
 import com.rajesh.officeclimate.data.repository.ClimateRepository
-import com.rajesh.officeclimate.data.repository.SettingsRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-
-data class UpdateBannerUiState(
-    val update: AvailableAppUpdate? = null,
-    val installing: Boolean = false,
-    val error: String? = null,
-)
 
 data class AppNotificationBannerUiState(
     val notification: AppNotification? = null,
@@ -28,7 +24,10 @@ data class AppNotificationBannerUiState(
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = SettingsRepository(application)
-    private val updateRepo = AppUpdateRepository(application, settingsRepo)
+    private val updateController = AppUpdateController(
+        AppUpdateRepository(application, settingsRepo, appSlug = "office-climate", buildApkHash = BuildConfig.APK_HASH),
+        viewModelScope,
+    )
 
     val climateRepo = ClimateRepository(settingsRepo, viewModelScope)
 
@@ -47,15 +46,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _controlError = MutableStateFlow<String?>(null)
     val controlError: StateFlow<String?> = _controlError
 
-    private val _updateBannerState = MutableStateFlow(UpdateBannerUiState())
-    val updateBannerState: StateFlow<UpdateBannerUiState> = _updateBannerState
+    val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
     private val _appNotificationBannerState = MutableStateFlow(AppNotificationBannerUiState())
     val appNotificationBannerState: StateFlow<AppNotificationBannerUiState> = _appNotificationBannerState
 
     init {
         climateRepo.start()
-        refreshUpdateBanner()
+        updateController.refresh()
         observeAppNotifications()
     }
 
@@ -142,58 +140,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun dismissUpdateBanner() {
-        val update = _updateBannerState.value.update ?: return
-        viewModelScope.launch {
-            updateRepo.dismissUpdate(update.artifactHash)
-            _updateBannerState.value = _updateBannerState.value.copy(update = null)
-        }
-    }
+    fun dismissUpdateBanner() = updateController.dismiss()
 
-    fun installUpdate() {
-        val update = _updateBannerState.value.update ?: return
-        if (_updateBannerState.value.installing) return
+    fun installUpdate() = updateController.install()
 
-        _updateBannerState.value = _updateBannerState.value.copy(installing = true, error = null)
-        viewModelScope.launch {
-            runCatching {
-                val apkFile = updateRepo.downloadUpdate(update)
-                updateRepo.launchInstaller(apkFile)
-            }.onFailure { e ->
-                Log.e("DashboardVM", "Update install failed", e)
-                _updateBannerState.value = _updateBannerState.value.copy(
-                    installing = false,
-                    error = "Update failed: ${e.message}",
-                )
-                return@launch
-            }
-
-            _updateBannerState.value = _updateBannerState.value.copy(installing = false)
-        }
-    }
-
-    fun clearUpdateError() {
-        _updateBannerState.value = _updateBannerState.value.copy(error = null)
-    }
+    fun clearUpdateError() = updateController.clearError()
 
     fun dismissAppNotificationBanner() {
         val notification = _appNotificationBannerState.value.notification ?: return
         viewModelScope.launch {
             settingsRepo.dismissAppNotification(notification.id)
             _appNotificationBannerState.value = AppNotificationBannerUiState()
-        }
-    }
-
-    private fun refreshUpdateBanner() {
-        viewModelScope.launch {
-            runCatching { updateRepo.getAvailableUpdate() }
-                .onSuccess { update ->
-                    _updateBannerState.value = UpdateBannerUiState(update = update)
-                }
-                .onFailure { e ->
-                    Log.w("DashboardVM", "Update check failed", e)
-                    _updateBannerState.value = UpdateBannerUiState()
-                }
         }
     }
 
