@@ -83,7 +83,7 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = onOpenEnrollment) {
-                    Text("⚙", style = MaterialTheme.typography.headlineMedium)
+                    Text("⚙", style = MaterialTheme.typography.headlineMedium, color = TextPrimary)
                 }
             }
         }
