@@ -634,6 +634,8 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     .context("HTTP server failed")
 }
 
+const HOME_SENSOR_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+
 /// Tells the home monitors their report interval once the broker is up,
 /// then keeps them in realtime mode. The Air Monitor Lite otherwise uploads
 /// one quarter-hour sample, minutes late, which is too stale to drive a zone.
@@ -647,7 +649,9 @@ fn start_home_sensor_interval_push(config: &AppConfig, home: &HomeState) -> Opti
     let config = config.clone();
     let macs = home.sensor_macs();
     Some(tokio::spawn(async move {
-        time::sleep(Duration::from_secs(5)).await;
+        // The broker starts with the server, and a monitor takes several
+        // seconds to reconnect; a command sent before it resubscribes is lost.
+        time::sleep(HOME_SENSOR_RECONNECT_GRACE).await;
         if interval_seconds > 0 {
             for mac in &macs {
                 if let Err(error) =
