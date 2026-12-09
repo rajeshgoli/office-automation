@@ -22,6 +22,7 @@ object HomeColors {
     val SecondaryDark = Color(0xFF6C6C70)
     val Heat = Color(0xFFFF9F0A)
     val Cool = Color(0xFF40C8E0)
+    val Auto = Color(0xFF30D158)
     val Locked = Color(0xFF30D158)
     val Unlocked = Color(0xFFFF9F0A)
     val Alert = Color(0xFFFF453A)
@@ -51,6 +52,7 @@ fun airQuality(ppm: Int?): Pair<String, Color>? = when {
 fun modeColor(mode: RoomMode): Color = when (mode) {
     RoomMode.Heat -> HomeColors.Heat
     RoomMode.Cool -> HomeColors.Cool
+    RoomMode.Auto -> HomeColors.Auto
     RoomMode.Off -> HomeColors.Label
 }
 

@@ -452,7 +452,7 @@ export interface HouseSensor {
   zone_serial: string | null;
 }
 
-export type HouseZoneMode = 'off' | 'heat' | 'cool';
+export type HouseZoneMode = 'off' | 'auto' | 'heat' | 'cool';
 
 export interface HouseZoneSettings {
   sensor_mac: string | null;

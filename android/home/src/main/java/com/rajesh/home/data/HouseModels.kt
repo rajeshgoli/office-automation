@@ -39,6 +39,8 @@ data class HouseSensor(
 /** What a room is set to. */
 enum class RoomMode(val wire: String, val label: String) {
     Off("off", "Off"),
+    /** Heats or cools, whichever the room needs. */
+    Auto("auto", "Auto"),
     Heat("heat", "Heat"),
     Cool("cool", "Cool");
 

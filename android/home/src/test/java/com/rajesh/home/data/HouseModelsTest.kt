@@ -78,7 +78,8 @@ class HouseModelsTest {
 
     @Test
     fun unknownModeReadsAsOff() {
-        assertEquals(RoomMode.Off, RoomMode.fromWire("auto"))
+        assertEquals(RoomMode.Off, RoomMode.fromWire("dry"))
+        assertEquals(RoomMode.Auto, RoomMode.fromWire("auto"))
         assertEquals(RoomMode.Cool, RoomMode.fromWire("cool"))
     }
 

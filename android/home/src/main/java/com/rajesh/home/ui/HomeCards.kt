@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -262,6 +263,7 @@ private fun activityIcon(zone: HouseZone, mode: RoomMode): ImageVector = when {
     zone.activity == "cooling" -> Icons.Rounded.AcUnit
     mode == RoomMode.Heat -> Icons.Rounded.LocalFireDepartment
     mode == RoomMode.Cool -> Icons.Rounded.AcUnit
+    mode == RoomMode.Auto -> Icons.Rounded.Thermostat
     else -> Icons.Rounded.PowerSettingsNew
 }
 
@@ -272,7 +274,11 @@ private fun isRunning(zone: HouseZone): Boolean =
 @Composable
 private fun RoomBadge(zone: HouseZone, mode: RoomMode, size: Dp = 38.dp) {
     val running = isRunning(zone)
-    val accent = if (zone.activity == "cooling" || (!running && mode == RoomMode.Cool)) HomeColors.Cool else HomeColors.Heat
+    val accent = when {
+        zone.activity == "cooling" -> HomeColors.Cool
+        zone.activity == "heating" -> HomeColors.Heat
+        else -> modeColor(mode)
+    }
     IconBadge(
         icon = activityIcon(zone, mode),
         tint = when {
@@ -408,7 +414,6 @@ fun RoomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val hasMonitor = zone.settings.sensorMac != null
-    val canRun = zone.connected && hasMonitor
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -436,7 +441,7 @@ fun RoomSheet(
             Text("in the room", fontSize = 14.sp, color = HomeColors.Secondary)
 
             Spacer(Modifier.height(28.dp))
-            ModeSelector(selected = mode, enabled = canRun, onSelect = onMode)
+            ModeSelector(selected = mode, enabled = zone.connected, onSelect = onMode)
 
             if (mode != RoomMode.Off) {
                 Spacer(Modifier.height(28.dp))
@@ -459,13 +464,17 @@ fun RoomSheet(
                 val low = "%.1f°".format(targetF - bandHalfWidthF)
                 val high = "%.1f°".format(targetF + bandHalfWidthF)
                 Text(
-                    if (mode == RoomMode.Heat) {
-                        "Heats when it drops to $low and rests at $high"
-                    } else {
-                        "Cools when it climbs to $high and rests at $low"
+                    when {
+                        !hasMonitor && mode == RoomMode.Auto ->
+                            "The heat pump heats or cools to stay near $targetF°"
+                        !hasMonitor -> "The heat pump holds $targetF° on its own"
+                        mode == RoomMode.Auto -> "Heats below $low and cools above $high"
+                        mode == RoomMode.Heat -> "Heats when it drops to $low and rests at $high"
+                        else -> "Cools when it climbs to $high and rests at $low"
                     },
                     fontSize = 13.sp,
                     color = HomeColors.Secondary,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
             }
 
@@ -479,10 +488,7 @@ fun RoomSheet(
                     Text("Resume now", color = HomeColors.Heat, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (!hasMonitor) {
-                Spacer(Modifier.height(20.dp))
-                Notice("This room has no air monitor, so it can only be off.", HomeColors.Secondary)
-            } else if (!zone.connected) {
+            if (!zone.connected) {
                 Spacer(Modifier.height(20.dp))
                 Notice("The indoor unit isn't responding.", HomeColors.Alert)
             }

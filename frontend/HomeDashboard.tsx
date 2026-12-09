@@ -13,7 +13,7 @@ import {
 } from './api';
 
 const POLL_MS = 15_000;
-const MODES = ['off', 'heat', 'cool'] as const;
+const MODES = ['off', 'auto', 'heat', 'cool'] as const;
 
 const toF = (c: number | null | undefined) => (c == null ? null : c * 9 / 5 + 32);
 const fmtF = (c: number | null | undefined, digits = 1) => {
@@ -103,12 +103,12 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
         )}
       </div>
 
-      <div className="grid grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-4 gap-1.5">
         {MODES.map((mode) => (
           <button
             key={mode}
             onClick={() => onSettings(zone, { mode })}
-            disabled={busy || !zone.connected || (mode !== 'off' && !settings.sensor_mac)}
+            disabled={busy || !zone.connected}
             className={`py-2 text-[11px] font-black uppercase rounded-lg transition-all disabled:opacity-40
               ${settings.mode === mode ? 'bg-zinc-200 text-black' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'}`}
           >
@@ -122,9 +122,13 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
           <div>
             <div className="text-[11px] font-bold uppercase tracking-wide text-zinc-500">Set to</div>
             <div className="text-[11px] text-zinc-600">
-              {settings.mode === 'heat'
-                ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · rests above ${(target + bandHalfWidthF).toFixed(1)}°`
-                : `cools above ${(target + bandHalfWidthF).toFixed(1)}° · rests below ${(target - bandHalfWidthF).toFixed(1)}°`}
+              {!settings.sensor_mac
+                ? "held by the unit's own thermostat"
+                : settings.mode === 'auto'
+                  ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · cools above ${(target + bandHalfWidthF).toFixed(1)}°`
+                  : settings.mode === 'heat'
+                    ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · rests above ${(target + bandHalfWidthF).toFixed(1)}°`
+                    : `cools above ${(target + bandHalfWidthF).toFixed(1)}° · rests below ${(target - bandHalfWidthF).toFixed(1)}°`}
             </div>
           </div>
           <div className="flex items-center gap-1">

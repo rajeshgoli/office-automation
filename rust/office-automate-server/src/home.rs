@@ -47,6 +47,10 @@ const DEFAULT_TARGET_TEMP_F: i64 = 68;
 /// A room set to heat starts this far below its set temperature and stops
 /// this far above it (the other way round for cool).
 const BAND_HALF_WIDTH_F: f64 = 1.5;
+/// Half the gap between the heat and cool setpoints when a room without a
+/// monitor runs the unit's own auto mode: 1 C either side of the set
+/// temperature, so the unit has a 2 C deadband to rest in.
+const THERMOSTAT_AUTO_HALF_GAP_C: f64 = 1.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HomeSensorReading {
@@ -75,13 +79,16 @@ pub struct HomeZone {
     pub cool_setpoint_c: Option<f64>,
 }
 
-/// What a room is set to. Heat and Cool mean OA keeps the room at
-/// `target_temp_f` from its monitor, switching the unit on and off around it.
+/// What a room is set to. With a paired monitor, OA keeps the room at
+/// `target_temp_f` by switching the unit on and off around it; Auto picks
+/// heat or cool from the reading. Without one, the unit's own thermostat
+/// holds the set temperature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ZoneMode {
     #[default]
     Off,
+    Auto,
     Heat,
     Cool,
 }
@@ -90,6 +97,7 @@ impl ZoneMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
             "heat" => Some(Self::Heat),
             "cool" => Some(Self::Cool),
             _ => None,
@@ -179,6 +187,11 @@ pub struct ZoneRuntime {
     pub expected_mode: Option<String>,
     pub last_command_at: Option<f64>,
     pub manual_hold_until: Option<f64>,
+    /// The room setting (mode and set temperature) last handed to the unit's
+    /// own thermostat, for rooms without a monitor. A setpoint the unit
+    /// reports differently afterwards was changed in the Kumo app and is left
+    /// alone until the room setting changes.
+    pub applied_setting: Option<(ZoneMode, i64)>,
     /// Why automation did or did not act on the last evaluation.
     pub status: Option<String>,
 }
@@ -612,7 +625,11 @@ impl HomeState {
 
     /// One automation pass over every zone.
     /// The zone's decision from its current settings, reading and runtime.
-    fn decide_zone_now(&self, serial: &str, now: f64) -> Option<(HomeZone, ZoneDecision)> {
+    fn decide_zone_now(
+        &self,
+        serial: &str,
+        now: f64,
+    ) -> Option<(HomeZone, HomeZoneSettings, ZoneDecision)> {
         let inner = self.read();
         let zone = inner.zones.iter().find(|zone| zone.serial == serial)?;
         let settings = inner
@@ -627,7 +644,7 @@ impl HomeState {
             .and_then(|mac| inner.sensors.get(mac));
         let runtime = inner.runtime.get(serial).cloned().unwrap_or_default();
         let decision = decide_zone(zone, &settings, sensor, &runtime, &self.config, now);
-        Some((zone.clone(), decision))
+        Some((zone.clone(), settings, decision))
     }
 
     pub async fn run_automation(&self) {
@@ -684,7 +701,7 @@ impl HomeState {
     /// One zone's decision, acted on. Callers hold `command_lock`.
     async fn run_zone(&self, serial: &str, source: &str) {
         let now = unix_now();
-        let Some((zone, decision)) = self.decide_zone_now(serial, now) else {
+        let Some((zone, settings, decision)) = self.decide_zone_now(serial, now) else {
             return;
         };
         match decision {
@@ -705,6 +722,11 @@ impl HomeState {
                 match self.send(&zone, command).await {
                     Ok(()) => {
                         self.mark_commanded(&zone.serial, command.mode, now, None);
+                        self.write()
+                            .runtime
+                            .entry(zone.serial.clone())
+                            .or_default()
+                            .applied_setting = Some((settings.mode, settings.target_temp_f));
                         self.set_status(&zone.serial, reason.clone());
                         self.log_action(
                             &zone,
@@ -813,8 +835,8 @@ impl HomeState {
             settings.sensor_mac = sensor_mac;
         }
         if let Some(mode) = update.mode.as_deref() {
-            settings.mode =
-                ZoneMode::parse(mode).ok_or_else(|| anyhow!("mode must be off, heat or cool"))?;
+            settings.mode = ZoneMode::parse(mode)
+                .ok_or_else(|| anyhow!("mode must be off, auto, heat or cool"))?;
         }
         if let Some(value) = update.target_temp_f {
             settings.target_temp_f = value;
@@ -1082,7 +1104,7 @@ pub fn decide_zone(
         return idle("off");
     }
     if settings.sensor_mac.is_none() {
-        return idle("no monitor paired");
+        return decide_thermostat_zone(zone, settings, runtime, config, now);
     }
     let Some(sensor) = sensor else {
         return idle("waiting for the monitor");
@@ -1116,6 +1138,33 @@ pub fn decide_zone(
     };
     match settings.mode {
         ZoneMode::Off => idle("off"),
+        // Heat below the band and cool above it, each stopping at the set
+        // temperature: the 1.5F either side where nothing runs keeps the
+        // unit from swinging between heat and cool.
+        ZoneMode::Auto => match zone.mode.as_str() {
+            "heat" if temp_f >= target_f => stop("pause heat"),
+            "heat" => idle("heating"),
+            "cool" if temp_f <= target_f => stop("pause cool"),
+            "cool" => idle("cooling"),
+            _ if temp_f <= target_f - width_f => ZoneDecision::Command {
+                command: HvacModeCommand::new(
+                    HvacControlMode::Heat,
+                    Some(heat_start_setpoint_c(zone, target_f)),
+                ),
+                action: "start heat",
+                temp_f,
+            },
+            _ if temp_f >= target_f + width_f => ZoneDecision::Command {
+                command: HvacModeCommand::new(
+                    HvacControlMode::Cool,
+                    Some(cool_start_setpoint_c(zone, target_f)),
+                ),
+                action: "start cool",
+                temp_f,
+            },
+            "off" => idle("in band"),
+            _ => stop("stop the unit"),
+        },
         ZoneMode::Heat => {
             let start = ZoneDecision::Command {
                 command: HvacModeCommand::new(
@@ -1152,6 +1201,68 @@ pub fn decide_zone(
                 _ => stop("stop the unit"),
             }
         }
+    }
+}
+
+/// A room without a monitor: its set temperature goes to the unit's own
+/// thermostat, and OA only keeps the unit in the room's mode. Auto uses the
+/// unit's dual-setpoint auto around the set temperature.
+fn decide_thermostat_zone(
+    zone: &HomeZone,
+    settings: &HomeZoneSettings,
+    runtime: &ZoneRuntime,
+    config: &HomeConfig,
+    now: f64,
+) -> ZoneDecision {
+    let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
+    if !zone.connected {
+        return idle("indoor unit is offline");
+    }
+    if runtime.manual_hold_until.is_some_and(|until| until > now) {
+        return idle("holding after a change in the Kumo app");
+    }
+    let target_f = settings.target_temp_f;
+    let target_c = round_half_degree(fahrenheit_to_celsius(target_f as f64));
+    let (command, wanted_mode) = match settings.mode {
+        ZoneMode::Off => return idle("off"),
+        ZoneMode::Heat => (
+            HvacModeCommand::new(HvacControlMode::Heat, Some(target_c)),
+            "heat",
+        ),
+        ZoneMode::Cool => (
+            HvacModeCommand::new(HvacControlMode::Cool, Some(target_c)),
+            "cool",
+        ),
+        ZoneMode::Auto => (
+            HvacModeCommand::auto(
+                target_c - THERMOSTAT_AUTO_HALF_GAP_C,
+                target_c + THERMOSTAT_AUTO_HALF_GAP_C,
+            ),
+            "auto",
+        ),
+    };
+    let unit_matches = zone.mode == wanted_mode;
+    if unit_matches && runtime.applied_setting == Some((settings.mode, target_f)) {
+        return idle(&format!("the unit holds {target_f}F"));
+    }
+    if !unit_matches
+        && runtime
+            .last_command_at
+            .is_some_and(|at| now - at < config.min_action_interval_seconds as f64)
+    {
+        return idle("waiting after the last change");
+    }
+    ZoneDecision::Command {
+        command,
+        action: if unit_matches {
+            "set the unit's thermostat"
+        } else {
+            "hand the room to the unit's thermostat"
+        },
+        temp_f: zone
+            .room_temp_c
+            .map(celsius_to_fahrenheit)
+            .unwrap_or(target_f as f64),
     }
 }
 
@@ -1330,6 +1441,111 @@ mod tests {
             commanded_mode(&decide("cool", 72.5, &settings)),
             Some(HvacControlMode::Off)
         );
+    }
+
+    #[test]
+    fn auto_heats_below_the_band_cools_above_it_and_stops_at_the_set_temperature() {
+        let settings = HomeZoneSettings {
+            mode: ZoneMode::Auto,
+            ..enabled_settings()
+        };
+        assert_eq!(
+            commanded_mode(&decide("off", 68.5, &settings)),
+            Some(HvacControlMode::Heat)
+        );
+        assert_eq!(
+            commanded_mode(&decide("off", 71.5, &settings)),
+            Some(HvacControlMode::Cool)
+        );
+        assert_eq!(commanded_mode(&decide("off", 70.9, &settings)), None);
+        assert_eq!(commanded_mode(&decide("heat", 69.9, &settings)), None);
+        assert_eq!(
+            commanded_mode(&decide("heat", 70.0, &settings)),
+            Some(HvacControlMode::Off)
+        );
+        assert_eq!(commanded_mode(&decide("cool", 70.1, &settings)), None);
+        assert_eq!(
+            commanded_mode(&decide("cool", 70.0, &settings)),
+            Some(HvacControlMode::Off)
+        );
+        // The unit in its own auto mode is stopped and left to OA.
+        assert_eq!(
+            commanded_mode(&decide("auto", 70.0, &settings)),
+            Some(HvacControlMode::Off)
+        );
+    }
+
+    fn thermostat(unit_mode: &str, mode: ZoneMode, runtime: &ZoneRuntime) -> ZoneDecision {
+        let settings = HomeZoneSettings {
+            sensor_mac: None,
+            mode,
+            target_temp_f: 68,
+            ..HomeZoneSettings::default()
+        };
+        decide_zone(
+            &zone(unit_mode),
+            &settings,
+            None,
+            runtime,
+            &HomeConfig::default(),
+            NOW,
+        )
+    }
+
+    #[test]
+    fn a_room_without_a_monitor_hands_its_set_temperature_to_the_unit() {
+        let runtime = ZoneRuntime::default();
+        match thermostat("off", ZoneMode::Heat, &runtime) {
+            ZoneDecision::Command { command, .. } => {
+                assert_eq!(command.mode, HvacControlMode::Heat);
+                assert_eq!(command.setpoint_c, Some(20.0));
+            }
+            other => panic!("expected a command, got {other:?}"),
+        }
+        match thermostat("off", ZoneMode::Auto, &runtime) {
+            ZoneDecision::Command { command, .. } => {
+                assert_eq!(command.mode, HvacControlMode::Auto);
+                assert_eq!(command.heat_setpoint_c, Some(19.0));
+                assert_eq!(command.cool_setpoint_c, Some(21.0));
+            }
+            other => panic!("expected a command, got {other:?}"),
+        }
+        assert_eq!(
+            thermostat("heat", ZoneMode::Off, &runtime),
+            ZoneDecision::Idle("off".to_string())
+        );
+    }
+
+    #[test]
+    fn a_room_without_a_monitor_leaves_a_kumo_app_setpoint_alone() {
+        let applied = ZoneRuntime {
+            applied_setting: Some((ZoneMode::Heat, 68)),
+            ..ZoneRuntime::default()
+        };
+        // Same mode, setting already handed over: whatever setpoint the unit
+        // now reports was chosen in the Kumo app.
+        assert!(matches!(
+            thermostat("heat", ZoneMode::Heat, &applied),
+            ZoneDecision::Idle(_)
+        ));
+        // The unit drifted to another mode with no hold left: put it back.
+        assert_eq!(
+            commanded_mode(&thermostat("cool", ZoneMode::Heat, &applied)),
+            Some(HvacControlMode::Heat)
+        );
+        // A new room setting goes to the unit even in the same mode.
+        assert_eq!(
+            commanded_mode(&thermostat("heat", ZoneMode::Cool, &applied)),
+            Some(HvacControlMode::Cool)
+        );
+        let held = ZoneRuntime {
+            manual_hold_until: Some(NOW + 60.0),
+            ..ZoneRuntime::default()
+        };
+        assert!(matches!(
+            thermostat("cool", ZoneMode::Heat, &held),
+            ZoneDecision::Idle(_)
+        ));
     }
 
     #[test]
