@@ -31,6 +31,7 @@ use crate::{
         HvacControlMode, HvacModeCommand, parse_kumo_adapter_status, read_kumo_site_zones,
         send_kumo_zone_command,
     },
+    philips::{LockStatus, PhilipsClient},
     policy::{HvacBandAction, HvacMode, get_hvac_band_action},
     qingping::{QingpingReading, normalize_device_mac, payload_battery, payload_sample_timestamp},
     state::OccupancyState,
@@ -186,6 +187,10 @@ struct HomeInner {
     kumo_error: Option<String>,
     settings: HomeSettings,
     runtime: HashMap<String, ZoneRuntime>,
+    lock: Option<LockStatus>,
+    lock_updated_at: Option<f64>,
+    lock_error: Option<String>,
+    last_lock_command_at: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -196,6 +201,20 @@ pub struct HomeState {
     database_path: PathBuf,
     /// Serializes zone writes so automation and a manual command never race.
     command_lock: Arc<AsyncMutex<()>>,
+    /// The front door lock, when `philips_home_access` is configured.
+    door_lock: Option<Arc<PhilipsClient>>,
+    /// Serializes lock commands.
+    door_lock_commands: Arc<AsyncMutex<()>>,
+}
+
+/// The front door lock as the Home tab shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct HomeLockView {
+    #[serde(flatten)]
+    pub status: Option<LockStatus>,
+    pub updated_at: Option<f64>,
+    pub error: Option<String>,
+    pub allow_unlock: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,6 +228,8 @@ pub struct HomeSnapshot {
     pub sensor_stale_seconds: u64,
     pub recent_actions: Vec<HomeActionRow>,
     pub default_zone_settings: HomeZoneSettings,
+    /// Absent when no lock is configured.
+    pub lock: Option<HomeLockView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,6 +271,8 @@ impl HomeState {
             mitsubishi: Arc::new(config.mitsubishi.clone()),
             database_path: config.runtime.database_path.clone(),
             command_lock: Arc::new(AsyncMutex::new(())),
+            door_lock: door_lock_client(&config.home),
+            door_lock_commands: Arc::new(AsyncMutex::new(())),
         }
     }
 
@@ -386,7 +409,105 @@ impl HomeState {
             sensor_stale_seconds: self.config.sensor_stale_seconds,
             recent_actions,
             default_zone_settings: HomeZoneSettings::default(),
+            lock: self.door_lock.as_ref().map(|_| HomeLockView {
+                status: inner.lock.clone(),
+                updated_at: inner.lock_updated_at,
+                error: inner.lock_error.clone(),
+                allow_unlock: self.config.lock.allow_unlock,
+            }),
         }
+    }
+
+    pub fn has_door_lock(&self) -> bool {
+        self.door_lock.is_some()
+    }
+
+    /// Reads the lock's state from the Philips cloud.
+    pub async fn refresh_door_lock(&self) {
+        let Some(client) = self.door_lock.clone() else {
+            return;
+        };
+        let result = client.lock_status().await;
+        let mut inner = self.write();
+        match result {
+            Ok(status) => {
+                inner.lock = Some(status);
+                inner.lock_updated_at = Some(unix_now());
+                inner.lock_error = None;
+            }
+            Err(error) => {
+                tracing::warn!("front door lock poll failed: {error:#}");
+                inner.lock_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    /// Locks or unlocks the front door from the Home tab. Never called by
+    /// automation.
+    pub async fn command_door_lock(&self, locked: bool, requested_by: &str) -> Result<()> {
+        let client = self
+            .door_lock
+            .clone()
+            .ok_or_else(|| anyhow!("no front door lock is configured"))?;
+        if !locked && !self.config.lock.allow_unlock {
+            bail!("unlocking from OA is turned off");
+        }
+        let _guard = self.door_lock_commands.lock().await;
+        let now = unix_now();
+        let status = {
+            let inner = self.read();
+            if inner
+                .last_lock_command_at
+                .is_some_and(|at| now - at < LOCK_COMMAND_INTERVAL_SECONDS)
+            {
+                bail!("wait a few seconds between lock commands");
+            }
+            inner.lock.clone()
+        };
+        let status = match status {
+            Some(status) => status,
+            None => client.lock_status().await?,
+        };
+        if status.gateway {
+            bail!("this lock is behind a Philips gateway, which OA does not drive");
+        }
+        let action = if locked { "lock" } else { "unlock" };
+        self.write().last_lock_command_at = Some(now);
+        let result = client.set_locked(&status.esn, locked).await;
+        let reason = format!("Home tab ({requested_by})");
+        let row = HomeActionRow {
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            zone_serial: LOCK_ACTION_ID.to_string(),
+            zone_name: Some(status.name.clone()),
+            action: if result.is_ok() {
+                action.to_string()
+            } else {
+                format!("{action} failed")
+            },
+            setpoint_c: None,
+            temp_c: None,
+            source: "manual".to_string(),
+            reason: Some(reason),
+        };
+        if let Err(error) = db::insert_home_action(&self.database_path, &row) {
+            tracing::warn!("failed to log front door lock command: {error:#}");
+        }
+        result?;
+        tracing::info!("front door {action} sent by {requested_by}");
+        {
+            let mut inner = self.write();
+            if let Some(current) = inner.lock.as_mut() {
+                current.locked = Some(locked);
+                current.state_changed_at = Some(now as i64);
+            }
+        }
+        // The cloud learns the new state from the lock a few seconds later.
+        let home = self.clone();
+        tokio::spawn(async move {
+            time::sleep(Duration::from_secs(LOCK_CONFIRM_DELAY_SECONDS)).await;
+            home.refresh_door_lock().await;
+        });
+        Ok(())
     }
 
     fn sensor_view(
@@ -777,6 +898,39 @@ impl HomeState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+const LOCK_ACTION_ID: &str = "front-door-lock";
+const LOCK_COMMAND_INTERVAL_SECONDS: f64 = 5.0;
+const LOCK_CONFIRM_DELAY_SECONDS: u64 = 15;
+
+fn door_lock_client(config: &HomeConfig) -> Option<Arc<PhilipsClient>> {
+    if !config.enabled || !config.lock.is_configured() {
+        return None;
+    }
+    match PhilipsClient::new(&config.lock) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(error) => {
+            tracing::warn!("front door lock disabled: {error:#}");
+            None
+        }
+    }
+}
+
+/// Polls the front door lock's state.
+pub fn start_door_lock_poll(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.has_door_lock() {
+        return None;
+    }
+    let interval_seconds = home.config.lock.poll_interval_seconds.max(30);
+    Some(tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            home.refresh_door_lock().await;
+        }
+    }))
 }
 
 pub fn home_sensor_macs(config: &HomeConfig) -> Vec<String> {

@@ -498,6 +498,22 @@ export interface HouseSnapshot {
   sensor_stale_seconds: number;
   recent_actions: HouseAction[];
   default_zone_settings: HouseZoneSettings;
+  /** Absent when no front door lock is configured. */
+  lock: HouseLock | null;
+}
+
+export interface HouseLock {
+  name?: string;
+  model?: string | null;
+  locked?: boolean | null;
+  state_changed_at?: number | null;
+  battery_percent?: number | null;
+  online?: boolean;
+  rssi_dbm?: number | null;
+  auto_lock?: boolean;
+  updated_at: number | null;
+  error: string | null;
+  allow_unlock: boolean;
 }
 
 async function houseRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -538,6 +554,10 @@ export function updateHouseZoneSettings(
 
 export function resumeHouseZone(serial: string): Promise<{ ok: boolean }> {
   return housePost(`/house/zones/${encodeURIComponent(serial)}/resume`);
+}
+
+export function setHouseDoorLock(action: 'lock' | 'unlock'): Promise<{ ok: boolean }> {
+  return housePost('/house/lock', { action, confirm: action === 'unlock' });
 }
 
 export function renameHouseSensor(mac: string, name: string): Promise<{ ok: boolean }> {

@@ -251,6 +251,7 @@ fn router_from_state(state: EdgeState) -> Router {
         .route("/house", get(forward_get))
         .route("/house/zones/{serial}/{action}", post(forward_post))
         .route("/house/sensors/{mac}", post(forward_post))
+        .route("/house/lock", post(forward_post))
         .route("/history", get(forward_get))
         .route("/history/sessions", get(forward_get))
         .route("/history/co2-ohlc", get(forward_get))
@@ -763,8 +764,8 @@ fn is_allowed_controller_route(method: &Method, path: &str) -> bool {
     }
 }
 
-/// `/house/zones/{serial}/{mode|settings|resume}` and `/house/sensors/{mac}`,
-/// with a single plain path segment for the id.
+/// `/house/zones/{serial}/{mode|settings|resume}`, `/house/sensors/{mac}`
+/// and `/house/lock`, with a single plain path segment for any id.
 fn is_house_control_route(path: &str) -> bool {
     let plain = |segment: &str| {
         !segment.is_empty()
@@ -779,6 +780,7 @@ fn is_house_control_route(path: &str) -> bool {
             plain(serial) && matches!(*action, "mode" | "settings" | "resume")
         }
         ["", "house", "sensors", mac] => plain(mac),
+        ["", "house", "lock"] => true,
         _ => false,
     }
 }
@@ -1339,6 +1341,13 @@ qingping:
         assert!(is_control_route(
             &Method::POST,
             "/house/zones/SERIAL123/settings"
+        ));
+        assert!(is_allowed_controller_route(&Method::POST, "/house/lock"));
+        assert!(is_control_route(&Method::POST, "/house/lock"));
+        assert!(!is_allowed_controller_route(&Method::GET, "/house/lock"));
+        assert!(!is_allowed_controller_route(
+            &Method::POST,
+            "/house/lock/extra"
         ));
     }
 

@@ -187,6 +187,9 @@ pub struct HomeConfig {
     /// Minimum time between two automated writes to the same zone.
     pub min_action_interval_seconds: u64,
     pub sensors: Vec<HomeSensorConfig>,
+    /// Filled from the top-level `philips_home_access:` section.
+    #[serde(skip)]
+    pub lock: PhilipsHomeAccessConfig,
 }
 
 impl Default for HomeConfig {
@@ -204,7 +207,81 @@ impl Default for HomeConfig {
             manual_hold_minutes: 120,
             min_action_interval_seconds: 10 * 60,
             sensors: Vec::new(),
+            lock: PhilipsHomeAccessConfig::default(),
         }
+    }
+}
+
+/// The front door lock, through the Philips Home Access cloud. The account
+/// should be one the lock is shared to, not the owner's: Philips keeps one
+/// session per account, so this one signs out any phone using it.
+///
+/// `sign_key_pem`, `encrypt_key_hex` and `login_token` are constants of the
+/// Philips Home Access app, the same for every user. They live in the
+/// gitignored config, not in the repository.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PhilipsHomeAccessConfig {
+    pub username: String,
+    pub password: String,
+    /// The region entry picked from the login response.
+    pub region: String,
+    /// Lock to show, matched case-insensitively on its nickname. Empty takes
+    /// the first lock on the account.
+    pub lock_name: String,
+    pub poll_interval_seconds: u64,
+    /// Allow unlocking from OA. Locking is always allowed.
+    pub allow_unlock: bool,
+    pub sign_key_pem: String,
+    pub encrypt_key_hex: String,
+    pub login_token: String,
+}
+
+impl PhilipsHomeAccessConfig {
+    pub fn is_configured(&self) -> bool {
+        [
+            &self.username,
+            &self.password,
+            &self.sign_key_pem,
+            &self.encrypt_key_hex,
+            &self.login_token,
+        ]
+        .iter()
+        .all(|value| !value.trim().is_empty())
+    }
+}
+
+impl Default for PhilipsHomeAccessConfig {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            password: String::new(),
+            region: "PhilipsNorthAmerica".to_string(),
+            lock_name: String::new(),
+            poll_interval_seconds: 60,
+            allow_unlock: true,
+            sign_key_pem: String::new(),
+            encrypt_key_hex: String::new(),
+            login_token: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PhilipsHomeAccessConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |value: &str| if value.is_empty() { "" } else { "<redacted>" };
+        formatter
+            .debug_struct("PhilipsHomeAccessConfig")
+            .field("username", &redacted(&self.username))
+            .field("password", &redacted(&self.password))
+            .field("region", &self.region)
+            .field("lock_name", &self.lock_name)
+            .field("poll_interval_seconds", &self.poll_interval_seconds)
+            .field("allow_unlock", &self.allow_unlock)
+            .field("sign_key_pem", &redacted(&self.sign_key_pem))
+            .field("encrypt_key_hex", &redacted(&self.encrypt_key_hex))
+            .field("login_token", &redacted(&self.login_token))
+            .finish()
     }
 }
 
@@ -750,6 +827,7 @@ struct FileConfig {
     presence: PresenceConfig,
     qingping: QingpingConfig,
     home: HomeConfig,
+    philips_home_access: PhilipsHomeAccessConfig,
     yolink: YoLinkConfig,
     artifacts: ArtifactConfig,
     cloudflare_access: CloudflareAccessConfig,
@@ -1189,7 +1267,10 @@ impl AppConfig {
             room_mode: file_config.room_mode,
             presence: file_config.presence,
             qingping: file_config.qingping,
-            home: file_config.home,
+            home: HomeConfig {
+                lock: file_config.philips_home_access,
+                ..file_config.home
+            },
             yolink: file_config.yolink,
             artifacts: file_config.artifacts,
             cloudflare_access: file_config.cloudflare_access,

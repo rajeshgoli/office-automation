@@ -173,3 +173,21 @@ telemetry:
   telemetry_db: data/telemetry.db
   engram_db: data/engram_state.db
   engram_registry: data/engram_concept_registry.md
+
+# Front door lock through the Philips Home Access cloud (optional; needs `home.enabled`).
+# Use an account the lock is shared to, not the owner's: Philips keeps one
+# session per account, so OA signs out any phone using this one.
+# philips_home_access:
+#   username: "you+oa@example.com"
+#   password: "..."
+#   region: "PhilipsNorthAmerica"   # entry picked from the login response
+#   lock_name: "Front door"         # lock nickname; empty takes the first lock
+#   poll_interval_seconds: 60
+#   allow_unlock: true              # locking is always allowed
+#   # Constants of the Philips Home Access app, the same for every user; see
+#   # const.py and api.py in github.com/rjbogz/philips_home_access.
+#   login_token: "..."
+#   encrypt_key_hex: "..."
+#   sign_key_pem: |
+#     -----BEGIN RSA PRIVATE KEY-----
+#     ...

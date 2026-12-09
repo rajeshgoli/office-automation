@@ -15,6 +15,7 @@ pub mod hvac;
 pub mod lan;
 pub mod migration;
 pub mod mqtt;
+pub mod philips;
 pub mod policy;
 pub mod presence;
 pub mod qingping;

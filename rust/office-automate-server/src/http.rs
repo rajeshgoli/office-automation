@@ -445,6 +445,7 @@ fn router_from_state(state: AppState) -> Router {
         .route("/house/zones/{serial}/settings", post(house_zone_settings))
         .route("/house/zones/{serial}/resume", post(house_zone_resume))
         .route("/house/sensors/{mac}", post(house_sensor_rename))
+        .route("/house/lock", post(house_door_lock))
         .route("/history", get(history))
         .route("/history/sessions", get(history_sessions))
         .route("/history/co2-ohlc", get(history_co2_ohlc))
@@ -605,6 +606,7 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     .context("failed to start MQTT ingress")?;
     let _home_interval_task = start_home_sensor_interval_push(&config, &app_state.home);
     let _home_task = crate::home::start_home_poll(app_state.home.clone());
+    let _door_lock_task = crate::home::start_door_lock_poll(app_state.home.clone());
     let yolink_hvac_trigger: yolink::DeviceIngressHook = Arc::new({
         let app_state = app_state.clone();
         let runtime_handle = runtime_handle.clone();
@@ -2223,6 +2225,45 @@ async fn house_zone_resume(State(state): State<AppState>, Path(serial): Path<Str
     match state.home.resume_automation(&serial) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(error) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseDoorLockPayload {
+    action: String,
+    /// Unlock must be confirmed explicitly; a bare request is refused.
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn house_door_lock(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthenticatedUser>>,
+    Json(payload): Json<HouseDoorLockPayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    if !state.home.has_door_lock() {
+        return house_error(StatusCode::NOT_FOUND, "no front door lock is configured");
+    }
+    let locked = match payload.action.as_str() {
+        "lock" => true,
+        "unlock" if payload.confirm => false,
+        "unlock" => {
+            return house_error(StatusCode::BAD_REQUEST, "unlock needs confirm: true");
+        }
+        _ => return house_error(StatusCode::BAD_REQUEST, "action must be lock or unlock"),
+    };
+    let requested_by = user
+        .map(|Extension(user)| user.email)
+        .unwrap_or_else(|| "unknown".to_string());
+    match state.home.command_door_lock(locked, &requested_by).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => {
+            tracing::warn!("front door lock command failed: {error:#}");
+            house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"))
+        }
     }
 }
 
