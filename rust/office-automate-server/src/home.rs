@@ -1207,7 +1207,7 @@ mod tests {
     #[test]
     fn parses_a_kumo_zone() {
         let raw = json!({
-            "name": "kids bedroom",
+            "name": "Guest room",
             "adapter": {
                 "deviceSerial": "SERIAL1",
                 "roomTemp": 21,
@@ -1220,7 +1220,7 @@ mod tests {
         });
         let zone = parse_home_zone(&raw).expect("zone");
         assert_eq!(zone.serial, "SERIAL1");
-        assert_eq!(zone.name, "kids bedroom");
+        assert_eq!(zone.name, "Guest room");
         assert_eq!(zone.mode, "heat");
         assert!(zone.connected);
         assert_eq!(zone.room_temp_c, Some(21.0));
