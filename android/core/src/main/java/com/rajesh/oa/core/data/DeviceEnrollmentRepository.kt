@@ -23,6 +23,7 @@ import java.net.URI
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.spec.ECGenParameterSpec
 import java.util.UUID
 
 @Serializable
@@ -115,31 +116,25 @@ class DeviceEnrollmentRepository(
 
     private fun generateKeyPair(alias: String): KeyPair {
         deleteDeviceKey(alias)
-        // RSA, not EC. With an Android Keystore EC key, Cloudflare's mTLS edge
-        // drops the connection right after the handshake (the app reports "Read
-        // error ... I/O error during system call"). EC keys were used in June and
-        // again from July to December. Every EC device failed and every RSA
-        // device works.
         val keyPairGenerator = KeyPairGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_RSA,
+            KeyProperties.KEY_ALGORITHM_EC,
             ANDROID_KEYSTORE,
         )
         keyPairGenerator.initialize(
-            KeyGenParameterSpec.Builder(
-                alias,
-                KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
-            )
-                .setKeySize(2048)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                // DIGEST_NONE is what makes the key usable for TLS. Conscrypt
+                // hashes the handshake itself and asks the Keystore to sign
+                // the digest with "NONEwithECDSA". Without DIGEST_NONE that
+                // call fails, the client cert can't be proven, and every
+                // request dies with an SSL error after enrollment succeeds.
+                // The SHA-2 digests are for the CSR signature.
                 .setDigests(
+                    KeyProperties.DIGEST_NONE,
                     KeyProperties.DIGEST_SHA256,
                     KeyProperties.DIGEST_SHA384,
                     KeyProperties.DIGEST_SHA512,
                 )
-                .setSignaturePaddings(
-                    KeyProperties.SIGNATURE_PADDING_RSA_PKCS1,
-                    KeyProperties.SIGNATURE_PADDING_RSA_PSS,
-                )
-                .setUserAuthenticationRequired(false)
                 .build(),
         )
         return keyPairGenerator.generateKeyPair()
@@ -148,7 +143,7 @@ class DeviceEnrollmentRepository(
     private fun buildCsrPem(keyPair: KeyPair, deviceName: String): String {
         val subject = X500Name("CN=${deviceName.ifBlank { "Office Automate Device" }}")
         val builder = JcaPKCS10CertificationRequestBuilder(subject, keyPair.public)
-        val signer = JcaContentSignerBuilder("SHA256withRSA").build(keyPair.private)
+        val signer = JcaContentSignerBuilder("SHA256withECDSA").build(keyPair.private)
         val csr: PKCS10CertificationRequest = builder.build(signer)
         val writer = StringWriter()
         JcaPEMWriter(writer).use { pemWriter ->
