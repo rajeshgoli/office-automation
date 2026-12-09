@@ -1040,12 +1040,19 @@ pub struct HomeSensorRow {
     pub pm25: Option<i64>,
     pub pm10: Option<i64>,
     pub battery: Option<i64>,
+    /// Unix seconds the sample was measured, which for a batch upload can be
+    /// minutes before it arrived.
+    pub sampled_at: f64,
 }
 
 pub fn insert_home_sensor_reading(database_path: &Path, row: &HomeSensorRow) -> Result<()> {
     let connection = Connection::open(database_path)
         .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let timestamp = chrono::DateTime::from_timestamp_millis((row.sampled_at * 1_000.0) as i64)
+        .map(|sampled| sampled.with_timezone(&chrono::Local))
+        .unwrap_or_else(chrono::Local::now)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     connection
         .execute(
             r#"
@@ -2847,6 +2854,42 @@ mod tests {
         );
         assert_eq!(normalize_project_name("fractal-quant-algo"), "fractal");
         assert_eq!(normalize_project_name("fractal-algo-rust"), "fractal");
+    }
+
+    #[test]
+    fn home_sensor_reading_is_stored_at_its_sample_time() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("office_climate.db");
+        migrate_database(&db_path).expect("migration");
+        let sampled_at = 1_796_846_400.0;
+
+        insert_home_sensor_reading(
+            &db_path,
+            &HomeSensorRow {
+                mac: "AABBCCDDEEFF".to_string(),
+                temp_c: Some(20.18),
+                humidity: None,
+                co2_ppm: Some(738),
+                pm25: None,
+                pm10: None,
+                battery: Some(96),
+                sampled_at,
+            },
+        )
+        .expect("insert");
+
+        let stored: String = Connection::open(&db_path)
+            .expect("open")
+            .query_row("SELECT timestamp FROM home_sensor_readings", [], |row| {
+                row.get(0)
+            })
+            .expect("query");
+        let expected = chrono::DateTime::from_timestamp(sampled_at as i64, 0)
+            .expect("timestamp")
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(stored, expected);
     }
 
     #[test]

@@ -281,7 +281,9 @@ impl HomeState {
             .read()
             .sensors
             .get(&mac)
-            .is_some_and(|current| current.received_at > sampled_at)
+            // The same sample can arrive twice, in a realtime upload and a
+            // batch; only a newer one replaces the current reading.
+            .is_some_and(|current| current.received_at >= sampled_at)
         {
             return;
         }
@@ -315,6 +317,7 @@ impl HomeState {
                 pm25: sensor.pm25,
                 pm10: sensor.pm10,
                 battery: sensor.battery,
+                sampled_at,
             };
             if let Err(error) = db::insert_home_sensor_reading(&self.database_path, &row) {
                 tracing::warn!("failed to store home sensor reading: {error:#}");
@@ -459,34 +462,41 @@ impl HomeState {
     }
 
     /// One automation pass over every zone.
+    /// The zone's decision from its current settings, reading and runtime.
+    fn decide_zone_now(&self, serial: &str, now: f64) -> Option<(HomeZone, ZoneDecision)> {
+        let inner = self.read();
+        let zone = inner.zones.iter().find(|zone| zone.serial == serial)?;
+        let settings = inner
+            .settings
+            .zones
+            .get(serial)
+            .cloned()
+            .unwrap_or_default();
+        let sensor = settings
+            .sensor_mac
+            .as_ref()
+            .and_then(|mac| inner.sensors.get(mac));
+        let runtime = inner.runtime.get(serial).cloned().unwrap_or_default();
+        let decision = decide_zone(zone, &settings, sensor, &runtime, &self.config, now);
+        Some((zone.clone(), decision))
+    }
+
     pub async fn run_automation(&self) {
         let _guard = self.command_lock.lock().await;
-        let now = unix_now();
-        let plans: Vec<(HomeZone, ZoneDecision)> = {
-            let inner = self.read();
-            inner
-                .zones
-                .iter()
-                .map(|zone| {
-                    let settings = inner
-                        .settings
-                        .zones
-                        .get(&zone.serial)
-                        .cloned()
-                        .unwrap_or_default();
-                    let sensor = settings
-                        .sensor_mac
-                        .as_ref()
-                        .and_then(|mac| inner.sensors.get(mac));
-                    let runtime = inner.runtime.get(&zone.serial).cloned().unwrap_or_default();
-                    let decision =
-                        decide_zone(zone, &settings, sensor, &runtime, &self.config, now);
-                    (zone.clone(), decision)
-                })
-                .collect()
-        };
+        let serials: Vec<String> = self
+            .read()
+            .zones
+            .iter()
+            .map(|zone| zone.serial.clone())
+            .collect();
 
-        for (zone, decision) in plans {
+        for serial in serials {
+            // Decide each zone just before acting on it: a settings change
+            // made while an earlier zone's write was in flight must count.
+            let now = unix_now();
+            let Some((zone, decision)) = self.decide_zone_now(&serial, now) else {
+                continue;
+            };
             match decision {
                 ZoneDecision::Idle(status) => self.set_status(&zone.serial, status),
                 ZoneDecision::Command {
