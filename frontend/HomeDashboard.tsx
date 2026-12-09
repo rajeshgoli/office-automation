@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  HouseLock,
   HouseSensor,
   HouseSnapshot,
   HouseZone,
@@ -7,6 +8,7 @@ import {
   fetchHouse,
   renameHouseSensor,
   resumeHouseZone,
+  setHouseDoorLock,
   setHouseZoneMode,
   updateHouseZoneSettings,
 } from './api';
@@ -298,6 +300,75 @@ const SensorRow: React.FC<{ sensor: HouseSensor; zoneName: string | null; onRena
   );
 };
 
+const UNLOCK_CONFIRM_MS = 5_000;
+
+const LockCard: React.FC<{ lock: HouseLock; onCommand: (action: 'lock' | 'unlock') => Promise<void> }> = ({ lock, onCommand }) => {
+  const [busy, setBusy] = useState(false);
+  const [confirmUnlock, setConfirmUnlock] = useState(false);
+
+  useEffect(() => {
+    if (!confirmUnlock) return undefined;
+    const timer = setTimeout(() => setConfirmUnlock(false), UNLOCK_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmUnlock]);
+
+  const send = async (action: 'lock' | 'unlock') => {
+    setBusy(true);
+    setConfirmUnlock(false);
+    try {
+      await onCommand(action);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const known = lock.locked != null;
+  const stateLabel = !known ? 'Unknown' : lock.locked ? 'Locked' : 'Unlocked';
+  const stateColor = !known ? 'text-zinc-400' : lock.locked ? 'text-emerald-400' : 'text-amber-300';
+  const lowBattery = lock.battery_percent != null && lock.battery_percent <= 25;
+
+  return (
+    <section className="bg-zinc-900/30 border border-zinc-800/50 rounded-3xl p-6 flex flex-col gap-4">
+      <div className="flex justify-between items-start gap-3">
+        <div>
+          <h2 className="text-xs font-bold uppercase tracking-widest text-zinc-500">{lock.name ?? 'Front door'}</h2>
+          <div className={`text-4xl font-black tracking-tight mt-1 ${stateColor}`}>{stateLabel}</div>
+          <div className="text-xs text-zinc-500 mt-1">
+            {lock.state_changed_at ? `since ${timeOf(lock.state_changed_at)}` : ''}
+            {lock.online === false && ' · lock offline'}
+            {lock.updated_at ? ` · checked ${ago(lock.updated_at)}` : ''}
+          </div>
+        </div>
+        {lock.battery_percent != null && (
+          <span className={`text-xs font-bold ${lowBattery ? 'text-rose-400' : 'text-zinc-400'}`}>
+            🔋 {lock.battery_percent}%{lowBattery ? ' · replace soon' : ''}
+          </span>
+        )}
+      </div>
+      {lock.error && <div className="text-xs text-amber-300">Philips: {lock.error}</div>}
+      <div className="flex gap-2">
+        <button
+          disabled={busy || lock.locked === true}
+          onClick={() => send('lock')}
+          className="flex-1 rounded-xl py-3 text-sm font-bold uppercase tracking-wide bg-zinc-800 text-zinc-200 disabled:opacity-40 hover:bg-zinc-700"
+        >
+          Lock
+        </button>
+        {lock.allow_unlock && (
+          <button
+            disabled={busy || lock.locked === false}
+            onClick={() => (confirmUnlock ? send('unlock') : setConfirmUnlock(true))}
+            className={`flex-1 rounded-xl py-3 text-sm font-bold uppercase tracking-wide disabled:opacity-40
+              ${confirmUnlock ? 'bg-amber-500 text-zinc-950' : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'}`}
+          >
+            {confirmUnlock ? 'Tap again to unlock' : 'Unlock'}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+};
+
 const HomeDashboard: React.FC = () => {
   const [snapshot, setSnapshot] = useState<HouseSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -355,6 +426,22 @@ const HomeDashboard: React.FC = () => {
         <div className="rounded-2xl border border-zinc-700 bg-zinc-900/50 p-4 text-xs text-zinc-400">
           Home automation is in dry-run: zones show what they would do, but only manual changes are sent.
         </div>
+      )}
+
+      {snapshot.lock && (
+        <LockCard
+          lock={snapshot.lock}
+          onCommand={async (action) => {
+            try {
+              await setHouseDoorLock(action);
+              setError(null);
+            } catch (lockError) {
+              setError(`Front door: ${lockError instanceof Error ? lockError.message : String(lockError)}`);
+            } finally {
+              load();
+            }
+          }}
+        />
       )}
 
       <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
