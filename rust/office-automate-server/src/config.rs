@@ -172,6 +172,13 @@ pub struct HomeConfig {
     pub sensor_stale_seconds: u64,
     /// Report interval pushed to the home monitors at startup.
     pub sensor_report_interval_seconds: i64,
+    /// The Air Monitor Lite uploads one sample per 15 minutes whatever its
+    /// report interval says. A realtime request (MQTT type 12) makes it send
+    /// one every this many seconds instead. 0 turns it off.
+    pub sensor_realtime_interval_seconds: u64,
+    /// How often the realtime request is renewed. Each request asks for three
+    /// times this, so one missed renewal does not stop the stream.
+    pub sensor_realtime_renew_seconds: u64,
     /// Store at most one reading per monitor per this many seconds.
     pub sensor_store_interval_seconds: u64,
     /// How long automation leaves a zone alone after it is changed by hand,
@@ -191,6 +198,8 @@ impl Default for HomeConfig {
             poll_interval_seconds: 60,
             sensor_stale_seconds: 10 * 60,
             sensor_report_interval_seconds: 60,
+            sensor_realtime_interval_seconds: 60,
+            sensor_realtime_renew_seconds: 5 * 60,
             sensor_store_interval_seconds: 60,
             manual_hold_minutes: 120,
             min_action_interval_seconds: 10 * 60,

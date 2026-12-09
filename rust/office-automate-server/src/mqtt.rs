@@ -20,7 +20,8 @@ use crate::{
     home::{HomeState, home_sensor_macs},
     qingping::{
         MAX_QINGPING_PAYLOAD_BYTES, QingpingReading, QingpingState, parse_qingping_payload,
-        qingping_down_topic, qingping_interval_payload, qingping_up_topic,
+        qingping_down_topic, qingping_interval_payload, qingping_realtime_payload,
+        qingping_up_topic,
     },
 };
 
@@ -65,6 +66,32 @@ pub async fn publish_qingping_interval_to(
     )
     .await
     .with_context(|| format!("failed to publish Qingping interval command to {topic}"))?;
+    Ok(())
+}
+
+/// Asks one monitor for live samples every `upload_interval_seconds` for
+/// the next `duration_seconds`.
+pub async fn publish_qingping_realtime_to(
+    config: &AppConfig,
+    device_mac: &str,
+    upload_interval_seconds: u64,
+    duration_seconds: u64,
+) -> Result<()> {
+    let topic = qingping_down_topic(device_mac);
+    let payload = serde_json::to_vec(&qingping_realtime_payload(
+        upload_interval_seconds,
+        duration_seconds,
+    ))
+    .context("failed to serialize Qingping realtime command")?;
+    publish_local_qingping_command(
+        &config.runtime.mqtt_host,
+        config.runtime.mqtt_port,
+        &config.qingping,
+        &topic,
+        payload,
+    )
+    .await
+    .with_context(|| format!("failed to publish Qingping realtime command to {topic}"))?;
     Ok(())
 }
 

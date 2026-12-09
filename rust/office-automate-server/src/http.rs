@@ -634,23 +634,46 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     .context("HTTP server failed")
 }
 
-/// The home monitors stream every few seconds until they are told their
-/// report interval. Send it once the broker is up; a monitor that is offline
-/// now just keeps streaming, which ingest throttles.
+/// Tells the home monitors their report interval once the broker is up,
+/// then keeps them in realtime mode. The Air Monitor Lite otherwise uploads
+/// one quarter-hour sample, minutes late, which is too stale to drive a zone.
 fn start_home_sensor_interval_push(config: &AppConfig, home: &HomeState) -> Option<JoinHandle<()>> {
     let interval_seconds = config.home.sensor_report_interval_seconds;
-    if !home.enabled() || interval_seconds <= 0 {
+    let realtime_seconds = config.home.sensor_realtime_interval_seconds;
+    let renew_seconds = config.home.sensor_realtime_renew_seconds.max(60);
+    if !home.enabled() || (interval_seconds <= 0 && realtime_seconds == 0) {
         return None;
     }
     let config = config.clone();
     let macs = home.sensor_macs();
     Some(tokio::spawn(async move {
         time::sleep(Duration::from_secs(5)).await;
-        for mac in macs {
-            if let Err(error) =
-                mqtt::publish_qingping_interval_to(&config, &mac, interval_seconds).await
-            {
-                tracing::warn!("failed to set home Qingping report interval: {error:#}");
+        if interval_seconds > 0 {
+            for mac in &macs {
+                if let Err(error) =
+                    mqtt::publish_qingping_interval_to(&config, mac, interval_seconds).await
+                {
+                    tracing::warn!("failed to set home Qingping report interval: {error:#}");
+                }
+            }
+        }
+        if realtime_seconds == 0 {
+            return;
+        }
+        let mut renew = time::interval(Duration::from_secs(renew_seconds));
+        loop {
+            renew.tick().await;
+            for mac in &macs {
+                if let Err(error) = mqtt::publish_qingping_realtime_to(
+                    &config,
+                    mac,
+                    realtime_seconds,
+                    renew_seconds * 3,
+                )
+                .await
+                {
+                    tracing::warn!("failed to request home Qingping realtime data: {error:#}");
+                }
             }
         }
     }))
