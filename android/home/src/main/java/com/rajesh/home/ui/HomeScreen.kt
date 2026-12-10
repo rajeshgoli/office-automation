@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,6 +79,26 @@ fun HomeScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var openSerial by rememberSaveable { mutableStateOf<String?>(null) }
     var areaOpen by rememberSaveable { mutableStateOf(false) }
+    var nightlightOpen by rememberSaveable { mutableStateOf(false) }
+    val nightlight by viewModel.nightlight.collectAsState()
+    val nightlightGoodnight by viewModel.nightlightGoodnight.collectAsState()
+
+    // The nightlight needs Bluetooth permission; ask the first time it's used.
+    var afterBluetooth by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        viewModel.nightlightAllowed = hasNightlightPermission(context)
+        afterBluetooth?.invoke()
+        afterBluetooth = null
+    }
+    SideEffect { viewModel.nightlightAllowed = hasNightlightPermission(context) }
+    val withBluetooth: (() -> Unit) -> Unit = { action ->
+        if (hasNightlightPermission(context)) {
+            action()
+        } else {
+            afterBluetooth = action
+            bluetoothPermission.launch(nightlightPermissions())
+        }
+    }
 
     // Poll only while the screen is visible.
     LaunchedEffect(lifecycleOwner) {
@@ -238,7 +259,9 @@ fun HomeScreen(
                         scene = scene,
                         busy = sceneBusy == scene.id,
                         enabled = sceneBusy == null,
-                        onRun = { viewModel.runScene(scene) },
+                        onRun = {
+                            if (scene.nightlight) withBluetooth { viewModel.runScene(scene) } else viewModel.runScene(scene)
+                        },
                     )
                 }
             }
@@ -279,6 +302,18 @@ fun HomeScreen(
                 fullWidth("outdoors") { SectionTitle("Outdoors") }
                 fullWidth("pollen") { PollenTile(pollen) }
             }
+
+            // At the bottom: the nightlight, when a scene uses one.
+            if (current.scenes.any { it.nightlight }) {
+                fullWidth("nightlight") {
+                    NightlightTile(nightlight) {
+                        withBluetooth {
+                            nightlightOpen = true
+                            viewModel.refreshNightlight()
+                        }
+                    }
+                }
+            }
         }
 
         val open = current?.zones?.firstOrNull { it.serial == openSerial }
@@ -312,6 +347,17 @@ fun HomeScreen(
                     areaOpen = false
                 },
                 onDismiss = { areaOpen = false },
+            )
+        }
+
+        if (nightlightOpen) {
+            NightlightSheet(
+                ui = nightlight,
+                goodnight = nightlightGoodnight,
+                onChange = viewModel::setNightlight,
+                onSaveForGoodnight = viewModel::saveNightlightForGoodnight,
+                onRetry = viewModel::refreshNightlight,
+                onDismiss = { nightlightOpen = false },
             )
         }
 

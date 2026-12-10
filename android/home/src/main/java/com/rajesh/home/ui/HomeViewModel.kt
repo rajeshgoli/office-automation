@@ -7,6 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.rajesh.home.BuildConfig
 import com.rajesh.home.background.HomeSync
 import com.rajesh.home.data.HouseScene
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import com.rajesh.home.data.NightlightState
+import com.rajesh.home.data.HatchRest
 import com.rajesh.home.data.NotifyCategory
 import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
@@ -261,10 +265,67 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Nightlight (a Bluetooth Hatch Rest this phone drives directly) ---
+
+    /** Set by the screen once Bluetooth permission is granted; Goodnight skips the light without it. */
+    var nightlightAllowed = false
+
+    private val hatch = HatchRest(application, viewModelScope)
+    private val _nightlight = MutableStateFlow(NightlightUi())
+    val nightlight: StateFlow<NightlightUi> = _nightlight
+    val nightlightGoodnight: StateFlow<NightlightState> =
+        prefs.nightlightGoodnight.stateIn(viewModelScope, SharingStarted.Eagerly, NightlightState.GOODNIGHT)
+    private var nightlightJob: Job? = null
+
+    /** Reads the light, e.g. when its sheet opens. */
+    fun refreshNightlight() {
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch { runNightlight { hatch.read(prefs.nightlightAddress.first()) } }
+    }
+
+    /** Shows [state] at once and sends it after a short pause, so a dragged slider sends once. */
+    fun setNightlight(state: NightlightState) {
+        _nightlight.update { it.copy(state = state) }
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch {
+            delay(NIGHTLIGHT_DEBOUNCE_MS)
+            runNightlight { hatch.apply(prefs.nightlightAddress.first(), state) }
+        }
+    }
+
+    fun saveNightlightForGoodnight(state: NightlightState) {
+        viewModelScope.launch { prefs.setNightlightGoodnight(state) }
+    }
+
+    private suspend fun runNightlight(action: suspend () -> Pair<String, NightlightState>) {
+        _nightlight.update { it.copy(busy = true, error = null) }
+        try {
+            val (address, state) = action()
+            prefs.setNightlightAddress(address)
+            _nightlight.update { NightlightUi(state = state, reached = true) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Nightlight failed", e)
+            _nightlight.update { it.copy(busy = false, error = e.message ?: "The nightlight didn't answer") }
+        }
+    }
+
+    override fun onCleared() {
+        hatch.close()
+    }
+
     fun runScene(scene: HouseScene) {
         if (_sceneBusy.value != null) return
         _sceneBusy.value = scene.id
         _commandError.value = null
+        if (scene.nightlight && nightlightAllowed) {
+            nightlightJob?.cancel()
+            nightlightJob = viewModelScope.launch {
+                val goodnight = prefs.nightlightGoodnight.first()
+                runNightlight { hatch.apply(prefs.nightlightAddress.first(), goodnight) }
+            }
+        }
         viewModelScope.launch {
             runCatching { house.runScene(scene.id) }
                 .onSuccess { outcome ->
@@ -326,5 +387,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val APP_SLUG = "home"
         const val POLL_MS = 10_000L
         const val TARGET_DEBOUNCE_MS = 700L
+        const val NIGHTLIGHT_DEBOUNCE_MS = 400L
     }
 }
+
+/** The nightlight as the screen shows it. */
+data class NightlightUi(
+    val state: NightlightState? = null,
+    /** Reached the light at least once since the screen opened. */
+    val reached: Boolean = false,
+    val busy: Boolean = false,
+    val error: String? = null,
+)

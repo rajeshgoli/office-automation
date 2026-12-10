@@ -64,6 +64,8 @@ class HomePreferences(private val context: Context) {
         val HEARTS_SEEN = longPreferencesKey("hearts_seen")
         val HEARTS_NOTIFIED = longPreferencesKey("hearts_notified")
         val HEARTS_SENT = stringSetPreferencesKey("hearts_sent")
+        val NIGHTLIGHT_ADDRESS = stringPreferencesKey("nightlight_address")
+        val NIGHTLIGHT_GOODNIGHT = stringPreferencesKey("nightlight_goodnight")
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -165,6 +167,26 @@ class HomePreferences(private val context: Context) {
             val trimmed = name.trim().take(MAX_NAME_LENGTH)
             val next = if (trimmed.isEmpty()) names - serial else names + (serial to trimmed)
             prefs[Keys.ROOM_NAMES] = json.encodeToString(namesSerializer, next)
+        }
+    }
+
+    /** The Bluetooth address of the nightlight this phone found, once it has. */
+    val nightlightAddress: Flow<String?> = context.homePrefs.data.map { it[Keys.NIGHTLIGHT_ADDRESS] }
+
+    suspend fun setNightlightAddress(address: String) {
+        context.homePrefs.edit { it[Keys.NIGHTLIGHT_ADDRESS] = address }
+    }
+
+    /** What Goodnight sets the nightlight to on this phone. */
+    val nightlightGoodnight: Flow<NightlightState> = context.homePrefs.data.map { prefs ->
+        prefs[Keys.NIGHTLIGHT_GOODNIGHT]
+            ?.let { runCatching { json.decodeFromString(NightlightState.serializer(), it) }.getOrNull() }
+            ?: NightlightState.GOODNIGHT
+    }
+
+    suspend fun setNightlightGoodnight(state: NightlightState) {
+        context.homePrefs.edit {
+            it[Keys.NIGHTLIGHT_GOODNIGHT] = json.encodeToString(NightlightState.serializer(), state.copy(on = true))
         }
     }
 

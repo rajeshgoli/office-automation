@@ -34,7 +34,12 @@ data class HouseSnapshot(
 )
 
 @Serializable
-data class HouseScene(val id: String, val name: String)
+data class HouseScene(
+    val id: String,
+    val name: String,
+    /** This phone turns its nightlight on too. */
+    val nightlight: Boolean = false,
+)
 
 @Serializable
 data class HouseGroup(

@@ -225,6 +225,9 @@ pub struct HomeSceneConfig {
     /// What the button says.
     pub name: String,
     pub lock_door: bool,
+    /// The phone running the scene also turns on its nightlight (a
+    /// Bluetooth Hatch Rest the phone talks to directly).
+    pub nightlight: bool,
     pub rooms: Vec<HomeSceneRoomConfig>,
 }
 

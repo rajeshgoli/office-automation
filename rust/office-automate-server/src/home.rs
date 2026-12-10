@@ -397,6 +397,8 @@ fn suggest_group(
 pub struct HomeSceneView {
     pub id: String,
     pub name: String,
+    /// The phone turns its nightlight on too.
+    pub nightlight: bool,
 }
 
 /// A group of rooms as the apps list it, its rooms in app order.
@@ -704,6 +706,7 @@ impl HomeState {
                     } else {
                         scene.name.clone()
                     },
+                    nightlight: scene.nightlight,
                 })
                 .collect(),
             groups,
@@ -2397,6 +2400,7 @@ mod tests {
             id: "goodnight".into(),
             name: "Goodnight".into(),
             lock_door: true,
+            nightlight: true,
             rooms: Vec::new(),
         }];
         home.config = Arc::new(config);
@@ -2406,6 +2410,7 @@ mod tests {
         assert_eq!(snapshot.hearts, Some(hearts));
         assert_eq!(snapshot.scenes.len(), 1);
         assert_eq!(snapshot.scenes[0].name, "Goodnight");
+        assert!(snapshot.scenes[0].nightlight);
     }
 
     #[test]
