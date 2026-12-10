@@ -182,19 +182,7 @@ fun HomeScreen(
                 fullWidth("climate") { SectionTitle("Climate") }
 
                 // The server puts the room used most first.
-                val featured = current.zones.first()
-                fullWidth("zone-${featured.serial}") {
-                    FeaturedRoomTile(
-                        zone = featured,
-                        mode = modeOf(featured),
-                        targetF = targetOf(featured),
-                        canAdjust = featured.connected,
-                        onNudge = { delta -> viewModel.nudgeTarget(featured, delta) },
-                        onOpen = { openSerial = featured.serial },
-                    )
-                }
-
-                items(current.zones.drop(1), key = { "zone-${it.serial}" }) { zone ->
+                items(current.zones, key = { "zone-${it.serial}" }) { zone ->
                     RoomTile(
                         zone = zone,
                         mode = modeOf(zone),

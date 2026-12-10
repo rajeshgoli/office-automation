@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Air
+import androidx.compose.material.icons.rounded.Grain
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -301,7 +303,7 @@ fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onOpen: () -> Unit) 
     Tile(
         modifier = Modifier
             .fillMaxWidth()
-            .height(132.dp),
+            .aspectRatio(1f),
         color = if (running) HomeColors.TileActive else HomeColors.Tile,
         onClick = onOpen,
     ) {
@@ -332,66 +334,40 @@ fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onOpen: () -> Unit) 
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            AirLine(zone, onLight = running)
         }
     }
 }
 
-/** The room used most: a full-width tile with its set temperature right on it. */
+/** Freshness and dust at a glance; rooms without a fresh reading show nothing. */
 @Composable
-fun FeaturedRoomTile(
-    zone: HouseZone,
-    mode: RoomMode,
-    targetF: Int,
-    canAdjust: Boolean,
-    onNudge: (Int) -> Unit,
-    onOpen: () -> Unit,
-) {
-    val running = isRunning(zone)
-    val label = if (running) HomeColors.LabelDark else HomeColors.Label
-    val secondary = if (running) HomeColors.SecondaryDark else HomeColors.Secondary
-    Tile(
-        modifier = Modifier.fillMaxWidth(),
-        color = if (running) HomeColors.TileActive else HomeColors.Tile,
-        onClick = onOpen,
+private fun AirLine(zone: HouseZone, onLight: Boolean) {
+    val reading = zone.reading
+    val levels = listOfNotNull(
+        freshness(reading?.co2Ppm),
+        particles(reading?.pm25, reading?.pm10),
+    )
+    Row(
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .height(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                RoomBadge(zone, mode, size = 44.dp)
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(zone.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = label)
-                    Text(roomStatus(zone, mode, targetF), fontSize = 14.sp, color = secondary)
-                }
-                Text(wholeF(zone.temperatureC), fontSize = 40.sp, fontWeight = FontWeight.Light, color = label)
-            }
-            if (mode != RoomMode.Off) {
-                Spacer(Modifier.height(14.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Set to", fontSize = 15.sp, color = secondary, modifier = Modifier.weight(1f))
-                    RoundButton(
-                        Icons.Rounded.Remove,
-                        "Cooler",
-                        enabled = canAdjust,
-                        background = if (running) Color(0xFFE5E5EA) else HomeColors.TileRaised,
-                        tint = label,
-                    ) { onNudge(-1) }
-                    Text(
-                        "$targetF°",
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = label,
-                        modifier = Modifier.width(72.dp),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    )
-                    RoundButton(
-                        Icons.Rounded.Add,
-                        "Warmer",
-                        enabled = canAdjust,
-                        background = if (running) Color(0xFFE5E5EA) else HomeColors.TileRaised,
-                        tint = label,
-                    ) { onNudge(1) }
-                }
-            }
+        levels.forEachIndexed { index, level ->
+            if (index > 0) Spacer(Modifier.width(10.dp))
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(level.color),
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                level.label,
+                fontSize = 12.sp,
+                color = if (onLight) HomeColors.SecondaryDark else HomeColors.Secondary,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -503,11 +479,24 @@ fun RoomSheet(
                         .padding(vertical = 14.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    reading.humidity?.let {
-                        AirStat(Icons.Rounded.WaterDrop, "${it.toInt()}%", "Humidity", HomeColors.Cool)
+                    freshness(reading.co2Ppm)?.let { level ->
+                        AirStat(Icons.Rounded.Air, level.label, "${reading.co2Ppm} ppm CO₂", level.color)
                     }
-                    airQuality(reading.co2Ppm)?.let { (label, color) ->
-                        AirStat(Icons.Rounded.Air, label, "${reading.co2Ppm} ppm CO₂", color)
+                    particles(reading.pm25, reading.pm10)?.let { level ->
+                        AirStat(
+                            Icons.Rounded.Grain,
+                            level.label,
+                            "PM2.5 ${reading.pm25 ?: "–"} · PM10 ${reading.pm10 ?: "–"}",
+                            level.color,
+                        )
+                    }
+                    reading.humidity?.let {
+                        AirStat(
+                            Icons.Rounded.WaterDrop,
+                            "${it.toInt()}%",
+                            humidityNote(it) ?: "Humidity",
+                            HomeColors.Cool,
+                        )
                     }
                 }
             }

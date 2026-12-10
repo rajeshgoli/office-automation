@@ -25,6 +25,7 @@ data class HouseSensorReading(
     val humidity: Double? = null,
     @SerialName("co2_ppm") val co2Ppm: Int? = null,
     val pm25: Int? = null,
+    val pm10: Int? = null,
     @SerialName("received_at") val receivedAt: Double = 0.0,
 )
 

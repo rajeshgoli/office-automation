@@ -40,13 +40,54 @@ fun preciseF(c: Double?): String = c?.let { "%.1f°".format(cToF(it)) } ?: "–"
 fun timeOf(unixSeconds: Double): String =
     DateFormat.getTimeInstance(DateFormat.SHORT).format(Date((unixSeconds * 1000).toLong()))
 
-/** How the air feels, from CO₂. */
-fun airQuality(ppm: Int?): Pair<String, Color>? = when {
+/** A one- or two-word verdict and its colour. */
+data class AirLevel(val label: String, val color: Color, val rank: Int)
+
+/** How fresh the air is, from CO₂: it builds up when a closed room is occupied. */
+fun freshness(ppm: Int?): AirLevel? = when {
     ppm == null -> null
-    ppm < 800 -> "Fresh" to HomeColors.Locked
-    ppm < 1200 -> "Okay" to HomeColors.Secondary
-    ppm < 2000 -> "Stuffy" to HomeColors.Heat
-    else -> "Poor" to HomeColors.Alert
+    ppm < 800 -> AirLevel("Fresh", HomeColors.Locked, 0)
+    ppm < 1200 -> AirLevel("Okay", HomeColors.Secondary, 1)
+    ppm < 2000 -> AirLevel("Stale", HomeColors.Heat, 2)
+    else -> AirLevel("Very stale", HomeColors.Alert, 3)
+}
+
+/**
+ * Dust and other particles in the air, from PM2.5 and PM10 against the US
+ * EPA's daily breakpoints (good / moderate / sensitive groups / unhealthy).
+ * The worse of the two counts.
+ */
+fun particles(pm25: Int?, pm10: Int?): AirLevel? {
+    if (pm25 == null && pm10 == null) return null
+    val fine = when {
+        pm25 == null -> 0
+        pm25 <= 9 -> 0
+        pm25 <= 35 -> 1
+        pm25 <= 55 -> 2
+        else -> 3
+    }
+    val coarse = when {
+        pm10 == null -> 0
+        pm10 <= 54 -> 0
+        pm10 <= 154 -> 1
+        pm10 <= 254 -> 2
+        else -> 3
+    }
+    return when (maxOf(fine, coarse)) {
+        0 -> AirLevel("Clean", HomeColors.Locked, 0)
+        1 -> AirLevel("Some dust", HomeColors.Secondary, 1)
+        2 -> AirLevel("Dusty", HomeColors.Heat, 2)
+        else -> AirLevel("Very dusty", HomeColors.Alert, 3)
+    }
+}
+
+/** Humidity in words: 30–50 % keeps dust mites and mould down. */
+fun humidityNote(percent: Double?): String? = when {
+    percent == null -> null
+    percent < 30 -> "Dry"
+    percent <= 50 -> "Comfortable"
+    percent <= 60 -> "A bit humid"
+    else -> "Humid"
 }
 
 fun modeColor(mode: RoomMode): Color = when (mode) {
