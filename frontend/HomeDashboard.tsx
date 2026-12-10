@@ -69,7 +69,8 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
   const settings = zone.settings;
   const reading = zone.sensor?.reading ?? null;
   const roomTemp = reading?.temp_c ?? null;
-  const held = zone.manual_hold_until != null;
+  const paused = zone.paused_by_kumo;
+  const held = paused || zone.manual_hold_until != null;
   const target = settings.target_temp_f;
   const running = settings.mode !== 'off';
 
@@ -176,7 +177,9 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
         {(zone.automation_status || held) && (
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span className={held ? 'text-amber-300' : 'text-zinc-500'}>
-              {held ? `Held after a Kumo-app change until ${timeOf(zone.manual_hold_until!)}` : zone.automation_status}
+              {paused
+                ? 'Set in the Kumo app or on the remote · OA leaves it until it is changed here'
+                : held ? `Held after a Home tab change until ${timeOf(zone.manual_hold_until!)}` : zone.automation_status}
               {!controlEnabled && running && !held ? ' (dry run)' : ''}
             </span>
             {held && (

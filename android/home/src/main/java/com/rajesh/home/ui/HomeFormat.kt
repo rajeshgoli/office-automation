@@ -126,6 +126,12 @@ fun roomStatus(zone: HouseZone, mode: RoomMode, targetF: Int, unit: TempUnit): S
     val target = setTemp(targetF, unit)
     return when {
         !zone.connected -> "Not responding"
+        zone.pausedByKumo -> when (zone.mode) {
+            "off" -> "Off · set in Kumo"
+            "heat" -> "Heating · set in Kumo"
+            "cool" -> "Cooling · set in Kumo"
+            else -> "On · set in Kumo"
+        }
         mode == RoomMode.Off -> if (zone.activity == "off") "Off" else "Off · unit running"
         zone.activity == "heating" -> "Heating to $target"
         zone.activity == "cooling" -> "Cooling to $target"

@@ -179,9 +179,22 @@ data class HouseZone(
     val settings: HouseZoneSettings = HouseZoneSettings(),
     val sensor: HouseSensor? = null,
     @SerialName("manual_hold_until") val manualHoldUntil: Double? = null,
+    /** Changed in the Kumo app or on the remote: OA leaves it alone until it's changed here. */
+    @SerialName("paused_by_kumo") val pausedByKumo: Boolean = false,
     /** heating, cooling, idle or off. */
     val activity: String = "off",
 ) {
+    /**
+     * Whether the room is on, as the household sees it: the unit's own state
+     * while a Kumo-side change has paused OA, else the room's setting here.
+     */
+    val effectiveMode: RoomMode
+        get() = when {
+            !pausedByKumo -> settings.roomMode
+            mode == "off" -> RoomMode.Off
+            else -> RoomMode.Auto
+        }
+
     /** Fresh air-monitor reading, if the room has one. */
     val reading: HouseSensorReading?
         get() = sensor?.takeIf { !it.stale }?.reading

@@ -138,7 +138,7 @@ fun HomeScreen(
     // This phone's room names replace the heat pumps' own everywhere below.
     val current = snapshot?.withRoomNames(roomNames)
     // A change not yet confirmed by the server shows straight away.
-    fun modeOf(zone: HouseZone): RoomMode = pending[zone.serial]?.mode ?: zone.settings.roomMode
+    fun modeOf(zone: HouseZone): RoomMode = pending[zone.serial]?.mode ?: zone.effectiveMode
     fun targetOf(zone: HouseZone): Int = pending[zone.serial]?.targetTempF ?: zone.settings.targetTempF
 
     Box(

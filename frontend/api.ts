@@ -473,6 +473,8 @@ export interface HouseZone {
   settings: HouseZoneSettings;
   sensor: HouseSensor | null;
   manual_hold_until: number | null;
+  /** Changed in the Kumo app or on the remote; OA leaves it until changed here. */
+  paused_by_kumo: boolean;
   automation_status: string | null;
   activity: 'heating' | 'cooling' | 'idle' | 'off';
 }

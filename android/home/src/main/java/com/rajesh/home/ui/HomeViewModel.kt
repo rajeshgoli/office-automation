@@ -194,7 +194,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** One tap on a room's icon: off if it's on, else on to its one-tap setting. */
     fun toggleRoom(zone: HouseZone) {
         targetJobs.remove(zone.serial)?.cancel()
-        val current = _pending.value[zone.serial]?.mode ?: zone.settings.roomMode
+        val current = _pending.value[zone.serial]?.mode ?: zone.effectiveMode
         if (current != RoomMode.Off) {
             _pending.update { it + (zone.serial to PendingRoom(mode = RoomMode.Off)) }
             sendRoom(zone, mode = RoomMode.Off)
@@ -212,7 +212,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun selectArea(serials: Collection<String>) {
         val zones = _snapshot.value?.zones ?: return
         zones.forEach { zone ->
-            val on = (_pending.value[zone.serial]?.mode ?: zone.settings.roomMode) != RoomMode.Off
+            val on = (_pending.value[zone.serial]?.mode ?: zone.effectiveMode) != RoomMode.Off
             if (on != (zone.serial in serials)) toggleRoom(zone)
         }
     }

@@ -7,7 +7,7 @@ use crate::{
     artifacts::{ARTIFACT_MAX_SIZE_BYTES, ArtifactStore, ArtifactUploadPolicy},
     blinds,
     config::AppConfig,
-    db, device, edge, erv, http, hubspace, hvac, migration, presence, telemetry,
+    db, device, edge, erv, home, http, hubspace, hvac, migration, presence, telemetry,
     validation::{
         self, CutoverValidationOptions, MqttCutoverStrategy, MqttRollbackState,
         RestoreVerification, RollbackValidationOptions, SecurityValidationOptions,
@@ -179,6 +179,8 @@ pub enum SmokeTarget {
     BlindsOpen,
     /// List the devices on the HubSpace account (read-only).
     Hubspace,
+    /// List the house's Kumo zones with mode and setpoints (read-only).
+    HomeZones,
 }
 
 #[derive(Debug, Subcommand, Clone, Copy, PartialEq, Eq)]
@@ -729,6 +731,23 @@ async fn run_smoke(config: &AppConfig, target: Option<SmokeTarget>) -> Result<()
                     );
                 }
             }
+            SmokeTarget::HomeZones => {
+                let zones =
+                    hvac::read_kumo_site_zones(&config.mitsubishi, &config.home.kumo_site_name)
+                        .await?;
+                println!("Kumo house zones OK: {}", zones.len());
+                for zone in zones.iter().filter_map(home::parse_home_zone) {
+                    println!(
+                        "  {} | connected={} mode={} heat_sp={:?} cool_sp={:?} room={:?}",
+                        zone.name,
+                        zone.connected,
+                        zone.mode,
+                        zone.heat_setpoint_c,
+                        zone.cool_setpoint_c,
+                        zone.room_temp_c
+                    );
+                }
+            }
         }
     }
 
@@ -743,6 +762,7 @@ fn smoke_targets(target: Option<SmokeTarget>) -> &'static [SmokeTarget] {
         Some(SmokeTarget::BlindsClose) => &[SmokeTarget::BlindsClose],
         Some(SmokeTarget::BlindsOpen) => &[SmokeTarget::BlindsOpen],
         Some(SmokeTarget::Hubspace) => &[SmokeTarget::Hubspace],
+        Some(SmokeTarget::HomeZones) => &[SmokeTarget::HomeZones],
         None => &[SmokeTarget::Erv, SmokeTarget::Hvac, SmokeTarget::Presence],
     }
 }

@@ -77,6 +77,20 @@ class HouseModelsTest {
     }
 
     @Test
+    fun aRoomChangedInKumoShowsTheUnitsOwnState() {
+        val running = json.decodeFromString(
+            HouseZone.serializer(),
+            """{"serial": "Z1", "name": "Den", "mode": "heat", "paused_by_kumo": true,
+                "settings": {"mode": "off", "target_temp_f": 68}}""",
+        )
+        assertEquals(RoomMode.Auto, running.effectiveMode)
+        val stopped = running.copy(mode = "off", settings = HouseZoneSettings(mode = "auto"))
+        assertEquals(RoomMode.Off, stopped.effectiveMode)
+        // Not paused: the room's setting here.
+        assertEquals(RoomMode.Auto, stopped.copy(pausedByKumo = false).effectiveMode)
+    }
+
+    @Test
     fun unknownModeReadsAsOff() {
         assertEquals(RoomMode.Off, RoomMode.fromWire("dry"))
         assertEquals(RoomMode.Auto, RoomMode.fromWire("auto"))

@@ -610,6 +610,7 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     .context("failed to start MQTT ingress")?;
     let _home_interval_task = start_home_sensor_interval_push(&config, &app_state.home);
     let _home_task = crate::home::start_home_poll(app_state.home.clone());
+    let _schedule_task = crate::home::start_home_schedules(app_state.home.clone());
     let _door_lock_task = crate::home::start_door_lock_poll(app_state.home.clone());
     let _pollen_task = crate::home::start_pollen_poll(app_state.home.clone());
     let _plug_task = crate::home::start_plug_poll(app_state.home.clone());

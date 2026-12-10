@@ -7,12 +7,18 @@
 //! starts at or below `heat_on`, the unit is switched off at `heat_off`, and
 //! likewise for cooling when cooling is enabled for the zone.
 //!
-//! A change made by hand -- from the Home tab, or from the Kumo app, detected
-//! as a mode the server did not set -- holds that zone for
-//! `home.manual_hold_minutes` before automation touches it again.
+//! A change made in the Kumo app, by a Kumo routine or on the remote -- a mode
+//! or set temperature the server did not set -- pauses OA for that room until
+//! the room is changed in the house app or by a schedule. A command from the
+//! web Home tab's unit controls holds the room for `home.manual_hold_minutes`.
+//!
+//! A room whose monitor is offline is handed to the unit's own thermostat, as
+//! a room without a monitor is, and taken back when the monitor returns.
+//!
+//! `home.schedules` sets rooms at times of day, the way a scene does.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -25,7 +31,7 @@ use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 
 use crate::{
-    config::{AppConfig, HomeConfig, MitsubishiConfig},
+    config::{AppConfig, HomeConfig, HomeSceneRoomConfig, HomeScheduleConfig, MitsubishiConfig},
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
     hubspace::{HubspaceClient, Plug},
@@ -43,6 +49,12 @@ pub const HOME_SETTINGS_KEY: &str = "home_settings";
 /// mode. A different mode seen within this window is not treated as a change
 /// made by hand.
 const COMMAND_SETTLE_SECONDS: f64 = 5.0 * 60.0;
+/// Kumo reports set temperatures in half degrees C, exactly as sent. A
+/// reported set temperature further than this from the one OA sent was
+/// changed outside OA.
+const SETPOINT_TOLERANCE_C: f64 = 0.25;
+/// What a room paused by a Kumo-side change reports as its status.
+const PAUSED_BY_KUMO: &str = "set in the Kumo app or on the remote";
 const RECENT_ACTION_LIMIT: usize = 30;
 const MIN_TARGET_TEMP_F: i64 = 55;
 const MAX_TARGET_TEMP_F: i64 = 85;
@@ -272,6 +284,10 @@ pub struct HomeSettings {
     pub zones: BTreeMap<String, HomeZoneSettings>,
     /// Keyed by normalized MAC.
     pub sensor_names: BTreeMap<String, String>,
+    /// Kumo serials of rooms changed in the Kumo app, by a Kumo routine or on
+    /// the remote. OA leaves them alone until they are changed in the house
+    /// app or by a schedule.
+    pub paused_by_kumo: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -279,6 +295,9 @@ pub struct ZoneRuntime {
     /// The mode the server last set or accepted; a different reported mode
     /// outside the settle window means someone changed it by hand.
     pub expected_mode: Option<String>,
+    /// The heat or cool set temperature the server last sent or accepted
+    /// for `expected_mode`; none while the unit is off or in auto.
+    pub expected_setpoint_c: Option<f64>,
     pub last_command_at: Option<f64>,
     pub manual_hold_until: Option<f64>,
     /// The room setting (mode and set temperature) last handed to the unit's
@@ -539,6 +558,9 @@ pub struct HomeZoneView {
     pub settings: HomeZoneSettings,
     pub sensor: Option<HomeSensorView>,
     pub manual_hold_until: Option<f64>,
+    /// Changed in the Kumo app, by a Kumo routine or on the remote: OA leaves
+    /// the room alone until it is changed in the house app.
+    pub paused_by_kumo: bool,
     pub automation_status: Option<String>,
     /// heating, cooling, idle (set to heat or cool, unit resting) or off.
     pub activity: &'static str,
@@ -701,6 +723,7 @@ impl HomeState {
                     manual_hold_until: runtime
                         .and_then(|runtime| runtime.manual_hold_until)
                         .filter(|until| *until > now),
+                    paused_by_kumo: inner.settings.paused_by_kumo.contains(&zone.serial),
                     automation_status: runtime.and_then(|runtime| runtime.status.clone()),
                     activity: zone_activity(zone, &settings),
                     settings,
@@ -889,31 +912,7 @@ impl HomeState {
             scene.name.clone()
         };
         let mut outcome = SceneOutcome::default();
-        for room in &scene.rooms {
-            let zone = self
-                .read()
-                .zones
-                .iter()
-                .find(|zone| zone.name.trim().eq_ignore_ascii_case(room.name.trim()))
-                .cloned();
-            let Some(zone) = zone else {
-                outcome.errors.push(format!("no room called {}", room.name));
-                continue;
-            };
-            let update = HomeZoneSettingsUpdate {
-                sensor_mac: None,
-                mode: Some(room.mode.clone()),
-                target_temp_f: room.target_temp_f,
-            };
-            let result = match self.update_zone_settings(&zone.serial, update) {
-                Ok(_) => self.apply_zone_now(&zone.serial).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(()) => outcome.rooms_set.push(zone.name.clone()),
-                Err(error) => outcome.errors.push(format!("{}: {error:#}", zone.name)),
-            }
-        }
+        (outcome.rooms_set, outcome.errors) = self.set_rooms(&scene.rooms, "app").await;
         if scene.lock_door {
             match self.command_door_lock(true, &label).await {
                 Ok(()) => outcome.door_locked = true,
@@ -927,6 +926,52 @@ impl HomeState {
             outcome.errors
         );
         Ok(outcome)
+    }
+
+    /// Sets each named room's mode and set temperature and acts on it now.
+    /// Returns the rooms set and the errors.
+    async fn set_rooms(
+        &self,
+        rooms: &[HomeSceneRoomConfig],
+        source: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut set = Vec::new();
+        let mut errors = Vec::new();
+        for room in rooms {
+            let zone = self
+                .read()
+                .zones
+                .iter()
+                .find(|zone| zone.name.trim().eq_ignore_ascii_case(room.name.trim()))
+                .cloned();
+            let Some(zone) = zone else {
+                errors.push(format!("no room called {}", room.name));
+                continue;
+            };
+            let update = HomeZoneSettingsUpdate {
+                sensor_mac: None,
+                mode: Some(room.mode.clone()),
+                target_temp_f: room.target_temp_f,
+            };
+            let result = match self.update_zone_settings(&zone.serial, update) {
+                Ok(_) => self.apply_zone_now_from(&zone.serial, source).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => set.push(zone.name.clone()),
+                Err(error) => errors.push(format!("{}: {error:#}", zone.name)),
+            }
+        }
+        (set, errors)
+    }
+
+    /// One `home.schedules` entry, run at its time of day.
+    pub async fn run_schedule(&self, schedule: &HomeScheduleConfig) {
+        let (set, errors) = self.set_rooms(&schedule.rooms, "schedule").await;
+        tracing::info!(
+            "home schedule {}: rooms {set:?}, errors {errors:?}",
+            schedule.at
+        );
     }
 
     /// A room's last `hours`, from its paired monitor and the commands sent.
@@ -1197,15 +1242,26 @@ impl HomeState {
         };
         let zones: Vec<HomeZone> = raw_zones.iter().filter_map(parse_home_zone).collect();
         let now = unix_now();
-        let hold_seconds = self.manual_hold_seconds();
         let mut external_changes = Vec::new();
         {
             let mut inner = self.write();
             for zone in &zones {
                 let runtime = inner.runtime.entry(zone.serial.clone()).or_default();
-                if note_reported_mode(runtime, &zone.mode, now, hold_seconds) {
+                if note_reported(runtime, zone, now) {
                     external_changes.push(zone.clone());
                 }
+            }
+            let mut newly_paused = false;
+            for zone in &external_changes {
+                newly_paused |= inner.settings.paused_by_kumo.insert(zone.serial.clone());
+                inner.runtime.entry(zone.serial.clone()).or_default().status =
+                    Some(PAUSED_BY_KUMO.to_string());
+            }
+            if newly_paused
+                && let Err(error) =
+                    db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &inner.settings)
+            {
+                tracing::warn!("failed to save paused home rooms: {error:#}");
             }
             inner.zones = zones;
             inner.zones_updated_at = Some(now);
@@ -1213,11 +1269,18 @@ impl HomeState {
         }
         for zone in external_changes {
             tracing::info!(
-                "home zone {} changed to {} outside OA; holding automation",
+                "home zone {} changed to {} outside OA; paused until changed in the app",
                 zone.name,
                 zone.mode
             );
-            self.log_action(&zone, &zone.mode, None, None, "kumo", "changed outside OA");
+            self.log_action(
+                &zone,
+                &zone.mode,
+                reported_setpoint_c(&zone),
+                None,
+                "kumo",
+                "changed in the Kumo app or on the remote",
+            );
         }
         Ok(())
     }
@@ -1243,6 +1306,19 @@ impl HomeState {
             .as_ref()
             .and_then(|mac| inner.sensors.get(mac));
         let runtime = inner.runtime.get(serial).cloned().unwrap_or_default();
+        if inner.settings.paused_by_kumo.contains(serial) {
+            let decision = ZoneDecision::Idle(PAUSED_BY_KUMO.to_string());
+            return Some((zone.clone(), settings, direction, decision));
+        }
+        // Monitors are heard from within a minute of a restart: give them
+        // that long before handing their rooms to the units' thermostats.
+        if settings.sensor_mac.is_some()
+            && sensor.is_none()
+            && now - self.started_at < self.config.sensor_stale_seconds as f64
+        {
+            let decision = ZoneDecision::Idle("waiting for the monitor".to_string());
+            return Some((zone.clone(), settings, direction, decision));
+        }
         let decision = decide_zone(
             zone,
             &settings,
@@ -1260,8 +1336,11 @@ impl HomeState {
                 if command.mode.as_str() == direction.unit_mode()
                     && known_unit_mode(zone, Some(&runtime)) != direction.unit_mode()
         );
+        // A room someone set the other way in the Kumo app or on the remote
+        // is theirs: the rooms OA runs do not wait on it.
         let opposed = inner.zones.iter().any(|other| {
             other.serial != serial
+                && !inner.settings.paused_by_kumo.contains(&other.serial)
                 && direction.opposed_by(known_unit_mode(other, inner.runtime.get(&other.serial)))
         });
         let decision = match decision {
@@ -1360,6 +1439,12 @@ impl HomeState {
     /// so it ends any Kumo-app hold and skips the wait between automated
     /// writes.
     pub async fn apply_zone_now(&self, serial: &str) -> Result<()> {
+        self.apply_zone_now_from(serial, "app").await
+    }
+
+    /// [`Self::apply_zone_now`] for a change from `source` (`app` or
+    /// `schedule`). It also ends a pause after a Kumo-side change.
+    async fn apply_zone_now_from(&self, serial: &str, source: &str) -> Result<()> {
         let _guard = self.command_lock.lock().await;
         let zone = self
             .zone(serial)
@@ -1369,6 +1454,7 @@ impl HomeState {
             let runtime = inner.runtime.entry(serial.to_string()).or_default();
             runtime.manual_hold_until = None;
             runtime.last_command_at = None;
+            self.unpause(&mut inner, serial);
             inner
                 .settings
                 .zones
@@ -1380,13 +1466,13 @@ impl HomeState {
             if self.read().direction.is_none() {
                 self.update_direction();
             }
-            return self.run_zone(serial, "app").await;
+            return self.run_zone(serial, source).await;
         }
         if zone.mode != "off" {
-            self.send(&zone, HvacModeCommand::new(HvacControlMode::Off, None))
-                .await?;
-            self.mark_commanded(serial, HvacControlMode::Off, unix_now(), None);
-            self.log_action(&zone, "off", None, None, "app", "set to off");
+            let command = HvacModeCommand::new(HvacControlMode::Off, None);
+            self.send(&zone, command).await?;
+            self.mark_commanded(serial, command, unix_now(), None);
+            self.log_action(&zone, "off", None, None, source, "set to off");
         }
         self.set_status(serial, "off".to_string());
         Ok(())
@@ -1396,6 +1482,7 @@ impl HomeState {
     /// write is logged in the zone's status and returned.
     async fn run_zone(&self, serial: &str, source: &str) -> Result<()> {
         let now = unix_now();
+        let by_unit = self.runs_on_unit_thermostat(serial, now);
         let Some((zone, settings, direction, decision)) = self.decide_zone_now(serial, now) else {
             return Ok(());
         };
@@ -1416,19 +1503,20 @@ impl HomeState {
                 let reason = format!("{action} at {temp_f:.1}F");
                 match self.send(&zone, command).await {
                     Ok(()) => {
-                        self.mark_commanded(&zone.serial, command.mode, now, None);
-                        // Only a room without a monitor hands its set
+                        self.mark_commanded(&zone.serial, command, now, None);
+                        // A room without a fresh monitor hands its set
                         // temperature to the unit; a monitored room's command
-                        // carries a backstop setpoint instead.
-                        if settings.sensor_mac.is_none()
-                            && command.mode.as_str() == direction.unit_mode()
+                        // carries a backstop setpoint instead, and ends any
+                        // handover.
                         {
-                            self.write()
-                                .runtime
-                                .entry(zone.serial.clone())
-                                .or_default()
-                                .applied_setting =
-                                Some((direction.zone_mode(), settings.target_temp_f));
+                            let mut inner = self.write();
+                            let runtime = inner.runtime.entry(zone.serial.clone()).or_default();
+                            if !by_unit {
+                                runtime.applied_setting = None;
+                            } else if command.mode.as_str() == direction.unit_mode() {
+                                runtime.applied_setting =
+                                    Some((direction.zone_mode(), settings.target_temp_f));
+                            }
                         }
                         self.set_status(&zone.serial, reason.clone());
                         self.log_action(
@@ -1486,7 +1574,8 @@ impl HomeState {
         };
         self.send(&zone, command).await?;
         let now = unix_now();
-        self.mark_commanded(serial, mode, now, Some(now + self.manual_hold_seconds()));
+        self.mark_commanded(serial, command, now, Some(now + self.manual_hold_seconds()));
+        self.unpause(&mut self.write(), serial);
         self.set_status(serial, "manual change from the Home tab".to_string());
         self.log_action(
             &zone,
@@ -1506,7 +1595,33 @@ impl HomeState {
         let mut inner = self.write();
         let runtime = inner.runtime.entry(serial.to_string()).or_default();
         runtime.manual_hold_until = None;
+        self.unpause(&mut inner, serial);
         Ok(())
+    }
+
+    /// Ends a pause after a Kumo-side change, saving it.
+    fn unpause(&self, inner: &mut HomeInner, serial: &str) {
+        if inner.settings.paused_by_kumo.remove(serial)
+            && let Err(error) =
+                db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &inner.settings)
+        {
+            tracing::warn!("failed to save paused home rooms: {error:#}");
+        }
+    }
+
+    /// Whether the room's set temperature is the unit's to hold: it has no
+    /// monitor, or its monitor is offline.
+    fn runs_on_unit_thermostat(&self, serial: &str, now: f64) -> bool {
+        let inner = self.read();
+        match inner
+            .settings
+            .zones
+            .get(serial)
+            .and_then(|settings| settings.sensor_mac.as_ref())
+        {
+            None => true,
+            Some(mac) => fresh_temp_c(inner.sensors.get(mac), &self.config, now).is_none(),
+        }
     }
 
     pub fn update_zone_settings(
@@ -1626,13 +1741,17 @@ impl HomeState {
     fn mark_commanded(
         &self,
         serial: &str,
-        mode: HvacControlMode,
+        command: HvacModeCommand,
         now: f64,
         hold_until: Option<f64>,
     ) {
         let mut inner = self.write();
         let runtime = inner.runtime.entry(serial.to_string()).or_default();
-        runtime.expected_mode = Some(mode.as_str().to_string());
+        runtime.expected_mode = Some(command.mode.as_str().to_string());
+        runtime.expected_setpoint_c = match command.mode {
+            HvacControlMode::Heat | HvacControlMode::Cool => command.setpoint_c,
+            HvacControlMode::Auto | HvacControlMode::Off => None,
+        };
         runtime.last_command_at = Some(now);
         if hold_until.is_some() {
             runtime.manual_hold_until = hold_until;
@@ -1806,32 +1925,93 @@ pub fn start_home_poll(home: HomeState) -> Option<JoinHandle<()>> {
     }))
 }
 
-/// Updates the zone's expected mode from a fresh report. Returns true when
-/// the mode was changed outside OA, which starts a manual hold.
-fn note_reported_mode(
-    runtime: &mut ZoneRuntime,
-    reported_mode: &str,
-    now: f64,
-    hold_seconds: f64,
-) -> bool {
-    match runtime.expected_mode.as_deref() {
-        None => {
-            runtime.expected_mode = Some(reported_mode.to_string());
-            false
-        }
-        Some(expected) if expected == reported_mode => false,
-        Some(_) => {
-            let settling = runtime
-                .last_command_at
-                .is_some_and(|at| now - at < COMMAND_SETTLE_SECONDS);
-            if settling {
-                return false;
-            }
-            runtime.expected_mode = Some(reported_mode.to_string());
-            runtime.manual_hold_until = Some(now + hold_seconds);
-            true
+/// Runs `home.schedules` at their times of day. A time missed while the
+/// server was down is not caught up.
+pub fn start_home_schedules(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.enabled() || home.config.schedules.is_empty() {
+        return None;
+    }
+    for schedule in &home.config.schedules {
+        if parse_clock(&schedule.at).is_none() {
+            tracing::warn!("home schedule at {:?} is not HH:MM; skipped", schedule.at);
         }
     }
+    Some(tokio::spawn(async move {
+        let mut last = minutes_of_day(&Local::now());
+        let mut interval = time::interval(Duration::from_secs(20));
+        loop {
+            interval.tick().await;
+            let now = minutes_of_day(&Local::now());
+            if now == last {
+                continue;
+            }
+            for index in due_schedules(&home.config.schedules, last, now) {
+                home.run_schedule(&home.config.schedules[index]).await;
+            }
+            last = now;
+        }
+    }))
+}
+
+/// The schedules whose time is after `last` and at or before `now`, both
+/// minutes past midnight; across midnight when `now` is less than `last`.
+fn due_schedules(schedules: &[HomeScheduleConfig], last: u32, now: u32) -> Vec<usize> {
+    schedules
+        .iter()
+        .enumerate()
+        .filter(|(_, schedule)| {
+            parse_clock(&schedule.at).is_some_and(|at| {
+                if last <= now {
+                    at > last && at <= now
+                } else {
+                    at > last || at <= now
+                }
+            })
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The set temperature the unit reports for the mode it is in; none when it
+/// is off or in auto.
+fn reported_setpoint_c(zone: &HomeZone) -> Option<f64> {
+    match zone.mode.as_str() {
+        "heat" => zone.heat_setpoint_c,
+        "cool" => zone.cool_setpoint_c,
+        _ => None,
+    }
+}
+
+/// Updates the zone's expected mode and set temperature from a fresh report.
+/// Returns true when either was changed outside OA: in the Kumo app, by a
+/// Kumo routine or on the remote. A report lagging OA's own command does not
+/// count.
+fn note_reported(runtime: &mut ZoneRuntime, zone: &HomeZone, now: f64) -> bool {
+    let reported_setpoint = reported_setpoint_c(zone);
+    let Some(expected) = runtime.expected_mode.clone() else {
+        runtime.expected_mode = Some(zone.mode.clone());
+        runtime.expected_setpoint_c = reported_setpoint;
+        return false;
+    };
+    let setpoint_changed = matches!(
+        (runtime.expected_setpoint_c, reported_setpoint),
+        (Some(sent), Some(reported)) if (sent - reported).abs() > SETPOINT_TOLERANCE_C
+    );
+    if expected == zone.mode && !setpoint_changed {
+        if runtime.expected_setpoint_c.is_none() {
+            runtime.expected_setpoint_c = reported_setpoint;
+        }
+        return false;
+    }
+    let settling = runtime
+        .last_command_at
+        .is_some_and(|at| now - at < COMMAND_SETTLE_SECONDS);
+    if settling {
+        return false;
+    }
+    runtime.expected_mode = Some(zone.mode.clone());
+    runtime.expected_setpoint_c = reported_setpoint;
+    true
 }
 
 /// Zones in `zone_order` (names, case-insensitive) first, in that order; the
@@ -1872,16 +2052,12 @@ pub fn decide_zone(
         return idle("off");
     }
     if settings.sensor_mac.is_none() {
-        return decide_thermostat_zone(zone, settings, runtime, config, now, direction);
+        return decide_thermostat_zone(zone, settings, runtime, config, now, direction, false);
     }
-    let Some(sensor) = sensor else {
-        return idle("waiting for the monitor");
-    };
-    if now - sensor.received_at > config.sensor_stale_seconds as f64 {
-        return idle("monitor is offline");
-    }
-    let Some(temp_c) = sensor.temp_c else {
-        return idle("monitor has no temperature");
+    // Without a fresh temperature OA would be guessing: the unit's own
+    // thermostat holds the set temperature until the monitor is back.
+    let Some(temp_c) = fresh_temp_c(sensor, config, now) else {
+        return decide_thermostat_zone(zone, settings, runtime, config, now, direction, true);
     };
     if !zone.connected {
         return idle("indoor unit is offline");
@@ -1902,6 +2078,8 @@ pub fn decide_zone(
     let temp_f = celsius_to_fahrenheit(temp_c);
     let target_f = settings.target_temp_f as f64;
     let width_f = BAND_HALF_WIDTH_F;
+    // The unit ran on its own thermostat while the monitor was offline.
+    let handed_over = runtime.applied_setting.is_some();
     let stop = |action: &'static str| ZoneDecision::Command {
         command: HvacModeCommand::new(HvacControlMode::Off, None),
         action,
@@ -1909,18 +2087,19 @@ pub fn decide_zone(
     };
     match direction {
         HouseDirection::Heat => {
-            let start = ZoneDecision::Command {
+            let start = |action: &'static str| ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Heat,
                     Some(heat_start_setpoint_c(zone, target_f + width_f)),
                 ),
-                action: "start heat",
+                action,
                 temp_f,
             };
             match zone.mode.as_str() {
                 "heat" if temp_f >= target_f + width_f => stop("pause heat"),
+                "heat" if handed_over => start("take the room back from the unit's thermostat"),
                 "heat" => idle("heating"),
-                _ if temp_f <= target_f - width_f => start,
+                _ if temp_f <= target_f - width_f => start("start heat"),
                 "off" => idle("in band"),
                 // Cool, auto, dry or fan while the house heats, and no
                 // Kumo-app hold is left: the house's direction wins.
@@ -1928,18 +2107,19 @@ pub fn decide_zone(
             }
         }
         HouseDirection::Cool => {
-            let start = ZoneDecision::Command {
+            let start = |action: &'static str| ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Cool,
                     Some(cool_start_setpoint_c(zone, target_f - width_f)),
                 ),
-                action: "start cool",
+                action,
                 temp_f,
             };
             match zone.mode.as_str() {
                 "cool" if temp_f <= target_f - width_f => stop("stop cool"),
+                "cool" if handed_over => start("take the room back from the unit's thermostat"),
                 "cool" => idle("cooling"),
-                _ if temp_f >= target_f + width_f => start,
+                _ if temp_f >= target_f + width_f => start("start cool"),
                 "off" => idle("in band"),
                 _ => stop("stop the unit"),
             }
@@ -1957,8 +2137,15 @@ fn decide_thermostat_zone(
     config: &HomeConfig,
     now: f64,
     direction: HouseDirection,
+    monitor_offline: bool,
 ) -> ZoneDecision {
-    let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
+    let idle = |reason: &str| {
+        ZoneDecision::Idle(if monitor_offline {
+            format!("monitor is offline; {reason}")
+        } else {
+            reason.to_string()
+        })
+    };
     if !zone.connected {
         return idle("indoor unit is offline");
     }
@@ -1994,16 +2181,23 @@ fn decide_thermostat_zone(
     }
     ZoneDecision::Command {
         command,
-        action: if unit_matches {
-            "set the unit's thermostat"
-        } else {
-            "hand the room to the unit's thermostat"
+        action: match (monitor_offline, unit_matches) {
+            (false, true) => "set the unit's thermostat",
+            (false, false) => "hand the room to the unit's thermostat",
+            (true, _) => "monitor offline: hand the room to the unit's thermostat",
         },
         temp_f: zone
             .room_temp_c
             .map(celsius_to_fahrenheit)
             .unwrap_or(target_f as f64),
     }
+}
+
+/// The monitor's temperature, if it has one and was heard from recently.
+fn fresh_temp_c(sensor: Option<&HomeSensorReading>, config: &HomeConfig, now: f64) -> Option<f64> {
+    sensor
+        .filter(|sensor| now - sensor.received_at <= config.sensor_stale_seconds as f64)
+        .and_then(|sensor| sensor.temp_c)
 }
 
 /// The unit's own setpoint is only a backstop: it must sit above the point
@@ -2363,7 +2557,7 @@ mod tests {
     }
 
     #[test]
-    fn automation_stays_idle_when_off_or_without_a_fresh_paired_reading() {
+    fn automation_stays_idle_when_off() {
         let settings = HomeZoneSettings {
             mode: ZoneMode::Off,
             ..enabled_settings()
@@ -2372,20 +2566,6 @@ mod tests {
             decide("off", 60.0, &settings),
             ZoneDecision::Idle("off".into())
         );
-
-        let settings = enabled_settings();
-        let mut stale = reading_f(60.0);
-        stale.received_at = NOW - 3_600.0;
-        let decision = decide_zone(
-            &zone("off"),
-            &settings,
-            Some(&stale),
-            &ZoneRuntime::default(),
-            &HomeConfig::default(),
-            NOW,
-            HouseDirection::Heat,
-        );
-        assert_eq!(decision, ZoneDecision::Idle("monitor is offline".into()));
     }
 
     #[test]
@@ -2544,47 +2724,214 @@ mod tests {
         assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
     }
 
-    #[test]
-    fn a_mode_changed_outside_oa_starts_a_hold() {
-        let mut runtime = ZoneRuntime::default();
-        assert!(!note_reported_mode(&mut runtime, "off", NOW, 7_200.0));
-        assert!(!note_reported_mode(
-            &mut runtime,
-            "off",
-            NOW + 60.0,
-            7_200.0
-        ));
-        assert!(note_reported_mode(
-            &mut runtime,
-            "heat",
-            NOW + 120.0,
-            7_200.0
-        ));
-        assert_eq!(runtime.manual_hold_until, Some(NOW + 120.0 + 7_200.0));
-        assert_eq!(runtime.expected_mode.as_deref(), Some("heat"));
+    fn reported(mode: &str, heat_setpoint_c: Option<f64>) -> HomeZone {
+        HomeZone {
+            heat_setpoint_c,
+            ..zone(mode)
+        }
     }
 
     #[test]
-    fn a_mode_lagging_our_own_command_is_not_a_manual_change() {
+    fn a_mode_changed_outside_oa_is_noticed() {
+        let mut runtime = ZoneRuntime::default();
+        assert!(!note_reported(&mut runtime, &zone("off"), NOW));
+        assert!(!note_reported(&mut runtime, &zone("off"), NOW + 60.0));
+        assert!(note_reported(&mut runtime, &zone("heat"), NOW + 120.0));
+        assert_eq!(runtime.expected_mode.as_deref(), Some("heat"));
+        // Noticed once, not at every poll after.
+        assert!(!note_reported(&mut runtime, &zone("heat"), NOW + 180.0));
+    }
+
+    #[test]
+    fn a_set_temperature_changed_outside_oa_is_noticed() {
+        // OA started heat at 22.0 C.
+        let mut runtime = ZoneRuntime {
+            expected_mode: Some("heat".into()),
+            expected_setpoint_c: Some(22.0),
+            last_command_at: Some(NOW),
+            ..ZoneRuntime::default()
+        };
+        // Kumo still reporting the old set temperature: not a change.
+        assert!(!note_reported(
+            &mut runtime,
+            &reported("heat", Some(16.0)),
+            NOW + 60.0
+        ));
+        assert!(!note_reported(
+            &mut runtime,
+            &reported("heat", Some(22.0)),
+            NOW + 120.0
+        ));
+        // A degree F down on the remote, after the command settled.
+        assert!(note_reported(
+            &mut runtime,
+            &reported("heat", Some(21.5)),
+            NOW + 600.0
+        ));
+        assert_eq!(runtime.expected_setpoint_c, Some(21.5));
+        // An idle unit's set temperatures are not watched.
+        let mut off = ZoneRuntime {
+            expected_mode: Some("off".into()),
+            ..ZoneRuntime::default()
+        };
+        assert!(!note_reported(&mut off, &reported("off", Some(16.0)), NOW));
+        assert!(!note_reported(
+            &mut off,
+            &reported("off", Some(25.0)),
+            NOW + 60.0
+        ));
+    }
+
+    #[test]
+    fn a_report_lagging_our_own_command_is_not_a_change_by_hand() {
         let mut runtime = ZoneRuntime {
             expected_mode: Some("heat".to_string()),
             last_command_at: Some(NOW),
             ..ZoneRuntime::default()
         };
-        assert!(!note_reported_mode(
-            &mut runtime,
-            "off",
-            NOW + 60.0,
-            7_200.0
-        ));
-        assert_eq!(runtime.manual_hold_until, None);
+        assert!(!note_reported(&mut runtime, &zone("off"), NOW + 60.0));
         // Past the settle window the old mode counts as a change by hand.
-        assert!(note_reported_mode(
-            &mut runtime,
-            "off",
-            NOW + 600.0,
-            7_200.0
+        assert!(note_reported(&mut runtime, &zone("off"), NOW + 600.0));
+    }
+
+    #[test]
+    fn a_room_whose_monitor_is_offline_goes_to_the_unit_thermostat_and_comes_back() {
+        let settings = enabled_settings();
+        let mut stale = reading_f(60.0);
+        stale.received_at = NOW - 3_600.0;
+        // Heating against its backstop when the monitor went quiet: the unit
+        // gets the set temperature (70F) instead.
+        let mut unit = zone("heat");
+        unit.heat_setpoint_c = Some(23.0);
+        let decision = decide_zone(
+            &unit,
+            &settings,
+            Some(&stale),
+            &ZoneRuntime::default(),
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
+        );
+        match decision {
+            ZoneDecision::Command {
+                command, action, ..
+            } => {
+                assert_eq!(command.mode, HvacControlMode::Heat);
+                assert_eq!(command.setpoint_c, Some(21.0));
+                assert!(action.starts_with("monitor offline"), "{action}");
+            }
+            other => panic!("expected a command, got {other:?}"),
+        }
+        // A room never heard from at all is handed over too.
+        assert_eq!(
+            commanded_mode(&decide_zone(
+                &zone("off"),
+                &settings,
+                None,
+                &ZoneRuntime::default(),
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            )),
+            Some(HvacControlMode::Heat)
+        );
+        // Handed over, the unit holds it.
+        let handed = ZoneRuntime {
+            applied_setting: Some((ZoneMode::Heat, 70)),
+            ..ZoneRuntime::default()
+        };
+        assert!(matches!(
+            decide_zone(
+                &zone("heat"),
+                &settings,
+                Some(&stale),
+                &handed,
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            ),
+            ZoneDecision::Idle(reason) if reason.starts_with("monitor is offline")
         ));
+        // Monitor back and the room below its stop point: OA takes it back
+        // with its backstop setpoint.
+        match decide_zone(
+            &zone("heat"),
+            &settings,
+            Some(&reading_f(69.0)),
+            &handed,
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
+        ) {
+            ZoneDecision::Command {
+                command, action, ..
+            } => {
+                assert_eq!(command.mode, HvacControlMode::Heat);
+                assert!(command.setpoint_c.unwrap() > 22.0);
+                assert_eq!(action, "take the room back from the unit's thermostat");
+            }
+            other => panic!("expected a command, got {other:?}"),
+        }
+        // Past its stop point: stop.
+        assert_eq!(
+            commanded_mode(&decide_zone(
+                &zone("heat"),
+                &settings,
+                Some(&reading_f(72.0)),
+                &handed,
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            )),
+            Some(HvacControlMode::Off)
+        );
+    }
+
+    #[test]
+    fn schedules_fire_once_as_their_minute_passes() {
+        let at = |at: &str| HomeScheduleConfig {
+            at: at.into(),
+            rooms: Vec::new(),
+        };
+        let schedules = [at("06:00"), at("22:30"), at("00:00"), at("bad")];
+        assert_eq!(due_schedules(&schedules, 359, 360), vec![0]);
+        assert!(due_schedules(&schedules, 360, 361).is_empty());
+        // A late tick still catches it.
+        assert_eq!(due_schedules(&schedules, 1349, 1352), vec![1]);
+        // Across midnight.
+        assert_eq!(due_schedules(&schedules, 1439, 0), vec![2]);
+        assert_eq!(due_schedules(&schedules, 1438, 1), vec![2]);
+    }
+
+    #[test]
+    fn a_room_paused_by_a_kumo_change_waits_for_the_app() {
+        let mut a = zone("off");
+        a.serial = "A".into();
+        let mut b = zone("cool");
+        b.serial = "B".into();
+        let (home, _dir) = test_home(vec![a, b], &[]);
+        let thermostat = HomeZoneSettings {
+            sensor_mac: None,
+            ..enabled_settings()
+        };
+        {
+            let mut inner = home.write();
+            inner.direction = Some(HouseDirection::Heat);
+            inner.settings.zones.insert("A".into(), thermostat.clone());
+            inner.settings.zones.insert("B".into(), thermostat);
+            inner.settings.paused_by_kumo.insert("B".into());
+        }
+        // B was set to cool on the remote: OA leaves it, and A does not wait
+        // on it.
+        let (_, _, _, decision) = home.decide_zone_now("B", unix_now()).unwrap();
+        assert_eq!(decision, ZoneDecision::Idle(PAUSED_BY_KUMO.into()));
+        let (_, _, _, decision) = home.decide_zone_now("A", unix_now()).unwrap();
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
+        // A change from the app ends the pause.
+        home.resume_automation("B").unwrap();
+        assert!(home.read().settings.paused_by_kumo.is_empty());
+        let (_, _, _, decision) = home.decide_zone_now("B", unix_now()).unwrap();
+        assert!(commanded_mode(&decision).is_some());
     }
 
     #[test]
