@@ -1264,10 +1264,24 @@ impl HomeState {
             other.serial != serial
                 && direction.opposed_by(known_unit_mode(other, inner.runtime.get(&other.serial)))
         });
-        let decision = if starts && opposed {
-            ZoneDecision::Idle("waiting for rooms running the other way to stop".to_string())
-        } else {
-            decision
+        let decision = match decision {
+            // This room runs the other way too: stop it, so the rooms do not
+            // wait on each other forever. It starts once all have stopped.
+            ZoneDecision::Command { temp_f, .. }
+                if starts
+                    && opposed
+                    && direction.opposed_by(known_unit_mode(zone, Some(&runtime))) =>
+            {
+                ZoneDecision::Command {
+                    command: HvacModeCommand::new(HvacControlMode::Off, None),
+                    action: "stop before the house switches",
+                    temp_f,
+                }
+            }
+            _ if starts && opposed => {
+                ZoneDecision::Idle("waiting for rooms running the other way to stop".to_string())
+            }
+            decision => decision,
         };
         Some((zone.clone(), settings, direction, decision))
     }
@@ -1406,7 +1420,9 @@ impl HomeState {
                         // Only a room without a monitor hands its set
                         // temperature to the unit; a monitored room's command
                         // carries a backstop setpoint instead.
-                        if settings.sensor_mac.is_none() {
+                        if settings.sensor_mac.is_none()
+                            && command.mode.as_str() == direction.unit_mode()
+                        {
                             self.write()
                                 .runtime
                                 .entry(zone.serial.clone())
@@ -2494,6 +2510,37 @@ mod tests {
             .unwrap()
             .expected_mode = Some("off".into());
         let (_, _, _, decision) = home.decide_zone_now("COLD", unix_now()).unwrap();
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
+    }
+
+    #[test]
+    fn rooms_all_running_the_old_way_stop_rather_than_wait_on_each_other() {
+        let mut a = zone("cool");
+        a.serial = "A".into();
+        let mut b = zone("cool");
+        b.serial = "B".into();
+        let (home, _dir) = test_home(vec![a, b], &[]);
+        let thermostat = HomeZoneSettings {
+            sensor_mac: None,
+            ..enabled_settings()
+        };
+        {
+            let mut inner = home.write();
+            inner.direction = Some(HouseDirection::Heat);
+            inner.settings.zones.insert("A".into(), thermostat.clone());
+            inner.settings.zones.insert("B".into(), thermostat);
+        }
+        for serial in ["A", "B"] {
+            let (_, _, _, decision) = home.decide_zone_now(serial, unix_now()).unwrap();
+            assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Off));
+        }
+        // With B stopped, A (still cooling) switches straight to heat.
+        home.write()
+            .runtime
+            .entry("B".into())
+            .or_default()
+            .expected_mode = Some("off".into());
+        let (_, _, _, decision) = home.decide_zone_now("A", unix_now()).unwrap();
         assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
     }
 
