@@ -1,9 +1,11 @@
 package com.rajesh.home.ui
 
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.rajesh.home.data.HouseLock
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
+import com.rajesh.home.data.TempUnit
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
@@ -30,11 +32,31 @@ object HomeColors {
 
 fun cToF(c: Double): Double = c * 9.0 / 5.0 + 32.0
 
-/** Whole degrees for tiles: `20.2` °C → `68°`. */
-fun wholeF(c: Double?): String = c?.let { "${cToF(it).roundToInt()}°" } ?: "–"
+fun fToC(f: Double): Double = (f - 32.0) * 5.0 / 9.0
 
-/** One decimal for the detail sheet: `20.2` °C → `68.4°`. */
-fun preciseF(c: Double?): String = c?.let { "%.1f°".format(cToF(it)) } ?: "–"
+/** The unit this phone shows temperatures in. */
+val LocalTempUnit = staticCompositionLocalOf { TempUnit.F }
+
+/** A measured temperature: whole degrees on tiles, one decimal in the room sheet. */
+fun roomTemp(c: Double?, unit: TempUnit, precise: Boolean = false): String {
+    c ?: return "–"
+    val value = if (unit == TempUnit.F) cToF(c) else c
+    return if (precise) "%.1f°".format(value) else "${value.roundToInt()}°"
+}
+
+/**
+ * A set temperature, kept in whole °F on the server. In Celsius it shows to
+ * the nearest half degree, the way thermostats show it: 69 °F → `20.5°`.
+ */
+fun setTemp(f: Int, unit: TempUnit): String {
+    if (unit == TempUnit.F) return "$f°"
+    val halves = (fToC(f.toDouble()) * 2).roundToInt()
+    return if (halves % 2 == 0) "${halves / 2}°" else "${halves / 2}.5°"
+}
+
+/** A band edge, a set temperature plus or minus the half width: one decimal. */
+fun bandTemp(f: Double, unit: TempUnit): String =
+    "%.1f°".format(if (unit == TempUnit.F) f else fToC(f))
 
 /** Unix seconds → local clock time, e.g. `3:42 PM`. */
 fun timeOf(unixSeconds: Double): String =
@@ -98,12 +120,15 @@ fun modeColor(mode: RoomMode): Color = when (mode) {
 }
 
 /** One line under a room's name: what it is doing, in plain words. */
-fun roomStatus(zone: HouseZone, mode: RoomMode, targetF: Int): String = when {
-    !zone.connected -> "Not responding"
-    mode == RoomMode.Off -> if (zone.activity == "off") "Off" else "Off · unit running"
-    zone.activity == "heating" -> "Heating to $targetF°"
-    zone.activity == "cooling" -> "Cooling to $targetF°"
-    else -> "${mode.label} · set to $targetF°"
+fun roomStatus(zone: HouseZone, mode: RoomMode, targetF: Int, unit: TempUnit): String {
+    val target = setTemp(targetF, unit)
+    return when {
+        !zone.connected -> "Not responding"
+        mode == RoomMode.Off -> if (zone.activity == "off") "Off" else "Off · unit running"
+        zone.activity == "heating" -> "Heating to $target"
+        zone.activity == "cooling" -> "Cooling to $target"
+        else -> "${mode.label} · set to $target"
+    }
 }
 
 /** The line under the big "Home" title. */

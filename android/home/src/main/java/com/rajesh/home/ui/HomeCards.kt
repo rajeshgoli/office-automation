@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.AlertDialog
@@ -95,7 +96,7 @@ private fun IconBadge(icon: ImageVector, tint: Color, background: Color, size: D
 }
 
 @Composable
-private fun RoundButton(
+internal fun RoundButton(
     icon: ImageVector,
     description: String,
     enabled: Boolean,
@@ -154,6 +155,45 @@ fun SectionTitle(text: String) {
         color = HomeColors.Label,
         modifier = Modifier.padding(start = 4.dp, top = 8.dp),
     )
+}
+
+/** A new version of the app is ready: one line and an Update button. */
+@Composable
+fun UpdateTile(versionName: String, installing: Boolean, onInstall: () -> Unit, onDismiss: () -> Unit) {
+    Tile(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                icon = Icons.Rounded.SystemUpdate,
+                tint = Color.White,
+                background = HomeColors.Cool,
+                size = 44.dp,
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Update available", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = HomeColors.Label)
+                Text(
+                    if (installing) "Downloading…" else "Version $versionName",
+                    fontSize = 14.sp,
+                    color = HomeColors.Secondary,
+                )
+                if (!installing) {
+                    Text(
+                        "Not now",
+                        fontSize = 14.sp,
+                        color = HomeColors.Secondary,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clickable(onClick = onDismiss),
+                    )
+                }
+            }
+            if (installing) {
+                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = HomeColors.Label)
+            } else {
+                PillAction("Update", background = HomeColors.Cool, color = Color.White, onClick = onInstall)
+            }
+        }
+    }
 }
 
 // --- Front door ----------------------------------------------------------------
@@ -274,32 +314,49 @@ private fun isRunning(zone: HouseZone): Boolean =
     zone.activity == "heating" || zone.activity == "cooling"
 
 @Composable
-private fun RoomBadge(zone: HouseZone, mode: RoomMode, size: Dp = 38.dp) {
+private fun RoomBadge(zone: HouseZone, mode: RoomMode, size: Dp = 38.dp, onToggle: (() -> Unit)? = null) {
     val running = isRunning(zone)
     val accent = when {
         zone.activity == "cooling" -> HomeColors.Cool
         zone.activity == "heating" -> HomeColors.Heat
         else -> modeColor(mode)
     }
-    IconBadge(
-        icon = activityIcon(zone, mode),
-        tint = when {
-            running -> Color.White
-            mode == RoomMode.Off -> HomeColors.Secondary
-            else -> accent
-        },
-        background = when {
-            running -> accent
-            else -> HomeColors.TileRaised
-        },
-        size = size,
-    )
+    val badge = @Composable {
+        IconBadge(
+            icon = activityIcon(zone, mode),
+            tint = when {
+                running -> Color.White
+                mode == RoomMode.Off -> HomeColors.Secondary
+                else -> accent
+            },
+            background = when {
+                running -> accent
+                else -> HomeColors.TileRaised
+            },
+            size = size,
+        )
+    }
+    if (onToggle == null) {
+        badge()
+    } else {
+        // A bigger touch target than the badge itself, like a light's icon in a home app.
+        Box(
+            modifier = Modifier
+                .offset(x = (-6).dp, y = (-6).dp)
+                .clip(CircleShape)
+                .clickable(enabled = zone.connected, onClickLabel = if (mode == RoomMode.Off) "Turn on" else "Turn off") {
+                    onToggle()
+                }
+                .padding(6.dp),
+        ) { badge() }
+    }
 }
 
-/** A room in the grid: tap for its controls. */
+/** A room in the grid: tap the icon to turn it on or off, anywhere else for its controls. */
 @Composable
-fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onOpen: () -> Unit) {
+fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onToggle: () -> Unit, onOpen: () -> Unit) {
     val running = isRunning(zone)
+    val unit = LocalTempUnit.current
     Tile(
         modifier = Modifier
             .fillMaxWidth()
@@ -309,10 +366,10 @@ fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onOpen: () -> Unit) 
     ) {
         Column(Modifier.fillMaxHeight()) {
             Row(verticalAlignment = Alignment.Top) {
-                RoomBadge(zone, mode)
+                RoomBadge(zone, mode, onToggle = onToggle)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    wholeF(zone.temperatureC),
+                    roomTemp(zone.temperatureC, unit),
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Light,
                     color = if (running) HomeColors.LabelDark else HomeColors.Label,
@@ -328,7 +385,7 @@ fun RoomTile(zone: HouseZone, mode: RoomMode, targetF: Int, onOpen: () -> Unit) 
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                roomStatus(zone, mode, targetF),
+                roomStatus(zone, mode, targetF, unit),
                 fontSize = 13.sp,
                 color = if (running) HomeColors.SecondaryDark else HomeColors.Secondary,
                 maxLines = 1,
@@ -390,6 +447,7 @@ fun RoomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val hasMonitor = zone.settings.sensorMac != null
+    val unit = LocalTempUnit.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -405,11 +463,11 @@ fun RoomSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(zone.name, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Text(roomStatus(zone, mode, targetF), fontSize = 15.sp, color = HomeColors.Secondary)
+            Text(roomStatus(zone, mode, targetF, unit), fontSize = 15.sp, color = HomeColors.Secondary)
 
             Spacer(Modifier.height(24.dp))
             Text(
-                preciseF(zone.temperatureC),
+                roomTemp(zone.temperatureC, unit, precise = true),
                 fontSize = 72.sp,
                 fontWeight = FontWeight.Thin,
                 color = HomeColors.Label,
@@ -430,20 +488,21 @@ fun RoomSheet(
                         modifier = Modifier.width(140.dp),
                     ) {
                         Text("SET TO", fontSize = 12.sp, letterSpacing = 1.sp, color = HomeColors.Secondary)
-                        Text("$targetF°", fontSize = 48.sp, fontWeight = FontWeight.Medium, color = modeColor(mode))
+                        Text(setTemp(targetF, unit), fontSize = 48.sp, fontWeight = FontWeight.Medium, color = modeColor(mode))
                     }
                     RoundButton(Icons.Rounded.Add, "Warmer", enabled = targetF < maxTargetF, size = 56.dp) {
                         onNudge(1)
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                val low = "%.1f°".format(targetF - bandHalfWidthF)
-                val high = "%.1f°".format(targetF + bandHalfWidthF)
+                val low = bandTemp(targetF - bandHalfWidthF, unit)
+                val high = bandTemp(targetF + bandHalfWidthF, unit)
+                val target = setTemp(targetF, unit)
                 Text(
                     when {
                         !hasMonitor && mode == RoomMode.Auto ->
-                            "The heat pump heats or cools to stay near $targetF°"
-                        !hasMonitor -> "The heat pump holds $targetF° on its own"
+                            "The heat pump heats or cools to stay near $target"
+                        !hasMonitor -> "The heat pump holds $target on its own"
                         mode == RoomMode.Auto -> "Heats below $low and cools above $high"
                         mode == RoomMode.Heat -> "Heats when it drops to $low and rests at $high"
                         else -> "Cools when it climbs to $high and rests at $low"
@@ -514,10 +573,29 @@ private fun AirStat(icon: ImageVector, value: String, caption: String, tint: Col
     }
 }
 
-/** An iOS-style segmented control: Off · Heat · Cool. */
+/** Off · Auto · Heat · Cool, as a segmented control. */
 @Composable
 private fun ModeSelector(selected: RoomMode, enabled: Boolean, onSelect: (RoomMode) -> Unit) {
-    val modes = RoomMode.entries
+    SegmentedControl(
+        options = RoomMode.entries,
+        selected = selected,
+        label = { it.label },
+        color = { if (it == RoomMode.Off) Color(0xFF636366) else modeColor(it) },
+        enabled = { enabled || it == RoomMode.Off },
+        onSelect = onSelect,
+    )
+}
+
+/** An iOS-style segmented control with a sliding thumb. */
+@Composable
+fun <T> SegmentedControl(
+    options: List<T>,
+    selected: T,
+    label: (T) -> String,
+    onSelect: (T) -> Unit,
+    color: (T) -> Color = { Color(0xFF636366) },
+    enabled: (T) -> Boolean = { true },
+) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
@@ -526,12 +604,9 @@ private fun ModeSelector(selected: RoomMode, enabled: Boolean, onSelect: (RoomMo
             .background(HomeColors.TileRaised)
             .padding(3.dp),
     ) {
-        val segment = maxWidth / modes.size
-        val offset by animateDpAsState(segment * modes.indexOf(selected), label = "thumb")
-        val thumb by animateColorAsState(
-            if (selected == RoomMode.Off) Color(0xFF636366) else modeColor(selected),
-            label = "thumbColor",
-        )
+        val segment = maxWidth / options.size
+        val offset by animateDpAsState(segment * options.indexOf(selected).coerceAtLeast(0), label = "thumb")
+        val thumb by animateColorAsState(color(selected), label = "thumbColor")
         Box(
             modifier = Modifier
                 .offset(x = offset)
@@ -541,19 +616,19 @@ private fun ModeSelector(selected: RoomMode, enabled: Boolean, onSelect: (RoomMo
                 .background(thumb),
         )
         Row(Modifier.fillMaxWidth()) {
-            modes.forEach { mode ->
-                val isSelected = mode == selected
-                val allowed = enabled || mode == RoomMode.Off
+            options.forEach { option ->
+                val isSelected = option == selected
+                val allowed = enabled(option)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = allowed && !isSelected) { onSelect(mode) },
+                        .clickable(enabled = allowed && !isSelected) { onSelect(option) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        mode.label,
+                        label(option),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = when {

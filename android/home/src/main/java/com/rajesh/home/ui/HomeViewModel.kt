@@ -6,10 +6,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rajesh.home.BuildConfig
 import com.rajesh.home.data.DeviceNotAuthorizedException
+import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
 import com.rajesh.home.data.HouseZone
+import com.rajesh.home.data.QuickOn
 import com.rajesh.home.data.RoomMode
+import com.rajesh.home.data.TempUnit
 import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.oa.core.ui.update.AppUpdateController
 import com.rajesh.oa.core.ui.update.UpdateBannerUiState
@@ -17,7 +20,9 @@ import com.rajesh.oa.core.update.AppUpdateRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -27,6 +32,18 @@ data class PendingRoom(val mode: RoomMode? = null, val targetTempF: Int? = null)
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = SettingsRepository(application)
     private val house = HouseRepository(settingsRepo)
+    private val prefs = HomePreferences(application)
+
+    val unit: StateFlow<TempUnit> =
+        prefs.unit.stateIn(viewModelScope, SharingStarted.Eagerly, TempUnit.F)
+
+    /** This phone's own names for rooms, keyed by zone serial. */
+    val roomNames: StateFlow<Map<String, String>> =
+        prefs.roomNames.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /** What tapping a room's icon turns it on to, keyed by zone serial. */
+    val quickOn: StateFlow<Map<String, QuickOn>> =
+        prefs.quickOn.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     private val updateController = AppUpdateController(
         AppUpdateRepository(application, settingsRepo, appSlug = APP_SLUG, buildApkHash = BuildConfig.APK_HASH),
         viewModelScope,
@@ -117,6 +134,42 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             targetJobs.remove(zone.serial)
             sendRoom(zone, targetTempF = next)
         }
+    }
+
+    /** The room's one-tap setting: this phone's choice, else Auto at the room's set temperature. */
+    fun quickOnFor(zone: HouseZone): QuickOn =
+        quickOn.value[zone.serial] ?: QuickOn(RoomMode.Auto.wire, zone.settings.targetTempF)
+
+    /** One tap on a room's icon: off if it's on, else on to its one-tap setting. */
+    fun toggleRoom(zone: HouseZone) {
+        targetJobs.remove(zone.serial)?.cancel()
+        val current = _pending.value[zone.serial]?.mode ?: zone.settings.roomMode
+        if (current != RoomMode.Off) {
+            _pending.update { it + (zone.serial to PendingRoom(mode = RoomMode.Off)) }
+            sendRoom(zone, mode = RoomMode.Off)
+            return
+        }
+        val preset = quickOnFor(zone)
+        _pending.update { it + (zone.serial to PendingRoom(preset.roomMode, preset.targetTempF)) }
+        sendRoom(zone, mode = preset.roomMode, targetTempF = preset.targetTempF)
+    }
+
+    fun setUnit(unit: TempUnit) {
+        viewModelScope.launch { prefs.setUnit(unit) }
+    }
+
+    fun setRoomName(zone: HouseZone, name: String) {
+        viewModelScope.launch { prefs.setRoomName(zone.serial, name) }
+    }
+
+    fun setQuickOn(zone: HouseZone, quickOn: QuickOn) {
+        val snapshot = _snapshot.value
+        val target = if (snapshot == null) {
+            quickOn.targetTempF
+        } else {
+            quickOn.targetTempF.coerceIn(snapshot.minTargetTempF, snapshot.maxTargetTempF)
+        }
+        viewModelScope.launch { prefs.setQuickOn(zone.serial, quickOn.copy(targetTempF = target)) }
     }
 
     private fun sendRoom(zone: HouseZone, mode: RoomMode? = null, targetTempF: Int? = null) {

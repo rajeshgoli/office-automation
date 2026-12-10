@@ -32,7 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -40,13 +40,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rajesh.home.data.HouseSnapshot
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
-import com.rajesh.oa.core.ui.update.UpdateAvailableBanner
 
 @Composable
 fun HomeScreen(
-    onOpenEnrollment: () -> Unit,
+    onOpenSettings: () -> Unit,
     viewModel: HomeViewModel = viewModel(),
 ) {
     val snapshot by viewModel.snapshot.collectAsState()
@@ -56,6 +56,7 @@ fun HomeScreen(
     val pending by viewModel.pending.collectAsState()
     val lockBusy by viewModel.lockBusy.collectAsState()
     val updateBanner by viewModel.updateBannerState.collectAsState()
+    val roomNames by viewModel.roomNames.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var openSerial by rememberSaveable { mutableStateOf<String?>(null) }
@@ -74,7 +75,8 @@ fun HomeScreen(
         }
     }
 
-    val current = snapshot
+    // This phone's room names replace the heat pumps' own everywhere below.
+    val current = snapshot?.withRoomNames(roomNames)
     // A change not yet confirmed by the server shows straight away.
     fun modeOf(zone: HouseZone): RoomMode = pending[zone.serial]?.mode ?: zone.settings.roomMode
     fun targetOf(zone: HouseZone): Int = pending[zone.serial]?.targetTempF ?: zone.settings.targetTempF
@@ -113,7 +115,7 @@ fun HomeScreen(
                             }
                         }
                     }
-                    IconButton(onClick = onOpenEnrollment, modifier = Modifier.padding(top = 8.dp)) {
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.padding(top = 8.dp)) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = HomeColors.Secondary)
                     }
                 }
@@ -121,12 +123,11 @@ fun HomeScreen(
 
             updateBanner.update?.let { update ->
                 fullWidth("update") {
-                    UpdateAvailableBanner(
+                    UpdateTile(
                         versionName = update.versionName,
-                        uploadedAt = update.uploadedAt,
                         installing = updateBanner.installing,
-                        onDismiss = viewModel::dismissUpdateBanner,
                         onInstall = viewModel::installUpdate,
+                        onDismiss = viewModel::dismissUpdateBanner,
                     )
                 }
             }
@@ -139,7 +140,7 @@ fun HomeScreen(
 
             if (notEnrolled) {
                 fullWidth("not-enrolled") {
-                    Notice("This phone isn't connected yet. Tap ⚙ and enter a pairing code.", HomeColors.Heat)
+                    Notice("This phone isn't connected any more. Tap ⚙ and pair it again.", HomeColors.Heat)
                 }
             }
 
@@ -187,6 +188,7 @@ fun HomeScreen(
                         zone = zone,
                         mode = modeOf(zone),
                         targetF = targetOf(zone),
+                        onToggle = { viewModel.toggleRoom(zone) },
                         onOpen = { openSerial = zone.serial },
                     )
                 }
@@ -214,3 +216,7 @@ fun HomeScreen(
 private fun LazyGridScope.fullWidth(key: String, content: @Composable () -> Unit) {
     item(key = key, span = { GridItemSpan(maxLineSpan) }) { content() }
 }
+
+/** The snapshot with this phone's names for rooms in place of the heat pumps' own. */
+fun HouseSnapshot.withRoomNames(names: Map<String, String>): HouseSnapshot =
+    if (names.isEmpty()) this else copy(zones = zones.map { zone -> names[zone.serial]?.let { zone.copy(name = it) } ?: zone })
