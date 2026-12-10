@@ -1,6 +1,16 @@
 package com.rajesh.home.ui
 
+import android.Manifest
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.remember
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +54,7 @@ import com.rajesh.home.data.HouseSnapshot
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     onOpenSettings: () -> Unit,
@@ -57,6 +68,12 @@ fun HomeScreen(
     val lockBusy by viewModel.lockBusy.collectAsState()
     val updateBanner by viewModel.updateBannerState.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
+    val sceneBusy by viewModel.sceneBusy.collectAsState()
+    val sceneResult by viewModel.sceneResult.collectAsState()
+    val heartsRain by viewModel.heartsRain.collectAsState()
+    val history by viewModel.history.collectAsState()
+    val unit = LocalTempUnit.current
+    val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var openSerial by rememberSaveable { mutableStateOf<String?>(null) }
@@ -66,6 +83,25 @@ fun HomeScreen(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.pollWhileVisible()
         }
+    }
+
+    // Ask once for notifications: door, air and pollen alerts arrive that way.
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(sceneResult) {
+        sceneResult?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            viewModel.clearSceneResult()
+        }
+    }
+
+    LaunchedEffect(openSerial) {
+        openSerial?.let(viewModel::loadHistory)
     }
 
     LaunchedEffect(updateBanner.error) {
@@ -107,7 +143,22 @@ fun HomeScreen(
                             .weight(1f)
                             .padding(start = 4.dp, top = 12.dp, bottom = 4.dp),
                     ) {
-                        Text("Home", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = HomeColors.Label)
+                        Text(
+                            "Home",
+                            fontSize = 34.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = HomeColors.Label,
+                            // A long press sends hearts to the other phones.
+                            modifier = Modifier.combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.sendHearts()
+                                },
+                            ),
+                        )
                         current?.let { house ->
                             val summary = houseSummary(house.lock, house.zones)
                             if (summary.isNotEmpty()) {
@@ -179,6 +230,18 @@ fun HomeScreen(
                 }
             }
 
+            current.scenes.forEach { scene ->
+                val wide = current.scenes.size % 2 == 1 && scene == current.scenes.last()
+                item(key = "scene-${scene.id}", span = { GridItemSpan(if (wide) maxLineSpan else 1) }) {
+                    SceneTile(
+                        scene = scene,
+                        busy = sceneBusy == scene.id,
+                        enabled = sceneBusy == null,
+                        onRun = { viewModel.runScene(scene) },
+                    )
+                }
+            }
+
             if (current.zones.isNotEmpty()) {
                 fullWidth("climate") { SectionTitle("Climate") }
 
@@ -192,6 +255,11 @@ fun HomeScreen(
                         onOpen = { openSerial = zone.serial },
                     )
                 }
+            }
+
+            current.pollen?.takeIf { it.types.isNotEmpty() }?.let { pollen ->
+                fullWidth("outdoors") { SectionTitle("Outdoors") }
+                fullWidth("pollen") { PollenTile(pollen) }
             }
         }
 
@@ -208,8 +276,11 @@ fun HomeScreen(
                 onNudge = { delta -> viewModel.nudgeTarget(open, delta) },
                 onResume = { viewModel.resumeZone(open) },
                 onDismiss = { openSerial = null },
+                history = history[open.serial],
             )
         }
+
+        HeartsRain(heartsRain)
     }
 }
 

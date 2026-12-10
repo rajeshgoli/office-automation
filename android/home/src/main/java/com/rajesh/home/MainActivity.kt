@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rajesh.home.background.HomeSyncWorker
 import com.rajesh.home.ui.HomeScreen
 import com.rajesh.home.ui.HomeViewModel
 import com.rajesh.home.ui.LocalTempUnit
@@ -33,6 +34,7 @@ import com.rajesh.oa.core.ui.theme.OaTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HomeSyncWorker.schedule(this)
         // Light status and navigation bar icons on the app's dark background.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),

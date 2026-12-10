@@ -4,6 +4,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
@@ -60,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import com.rajesh.home.data.HouseLock
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
+import com.rajesh.home.data.ZoneHistory
 
 private val TileShape = RoundedCornerShape(22.dp)
 
@@ -444,6 +447,7 @@ fun RoomSheet(
     onNudge: (Int) -> Unit,
     onResume: () -> Unit,
     onDismiss: () -> Unit,
+    history: ZoneHistory? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val hasMonitor = zone.settings.sensorMac != null
@@ -457,6 +461,7 @@ fun RoomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp),
@@ -557,6 +562,19 @@ fun RoomSheet(
                             HomeColors.Cool,
                         )
                     }
+                }
+            }
+
+            if (history != null && history.points.size >= 2) {
+                Spacer(Modifier.height(20.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(HomeColors.TileRaised)
+                        .padding(14.dp),
+                ) {
+                    HistoryChart(history, unit)
                 }
             }
         }

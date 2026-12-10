@@ -5,6 +5,10 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rajesh.home.BuildConfig
+import com.rajesh.home.background.HomeSync
+import com.rajesh.home.data.HouseScene
+import com.rajesh.home.data.NotifyCategory
+import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
@@ -77,6 +81,26 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
+    /** Notification categories this phone has turned off. */
+    val notifyOff: StateFlow<Set<NotifyCategory>> =
+        prefs.notifyOff.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    /** The scene running now, by id. */
+    private val _sceneBusy = MutableStateFlow<String?>(null)
+    val sceneBusy: StateFlow<String?> = _sceneBusy
+
+    /** What the last scene did, in a sentence, until shown. */
+    private val _sceneResult = MutableStateFlow<String?>(null)
+    val sceneResult: StateFlow<String?> = _sceneResult
+
+    /** Goes up by one each time hearts should rain on this screen. */
+    private val _heartsRain = MutableStateFlow(0)
+    val heartsRain: StateFlow<Int> = _heartsRain
+
+    /** The last 24 hours of rooms whose sheet was opened, by zone serial. */
+    private val _history = MutableStateFlow<Map<String, ZoneHistory>>(emptyMap())
+    val history: StateFlow<Map<String, ZoneHistory>> = _history
+
     init {
         updateController.refresh()
     }
@@ -95,6 +119,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 _snapshot.value = it
                 _loadError.value = null
                 _notEnrolled.value = false
+                runCatching { HomeSync.handle(getApplication(), it, inApp = true) }
+                    .onFailure { e -> Log.w(TAG, "Widget and notification update failed", e) }
+                if (prefs.takeHeartsToShow(it.hearts, System.currentTimeMillis() / 1000.0)) {
+                    _heartsRain.update { count -> count + 1 }
+                }
             }
             .onFailure { e ->
                 Log.w(TAG, "House refresh failed", e)
@@ -206,6 +235,56 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             _lockBusy.value = false
             refresh()
         }
+    }
+
+    fun runScene(scene: HouseScene) {
+        if (_sceneBusy.value != null) return
+        _sceneBusy.value = scene.id
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.runScene(scene.id) }
+                .onSuccess { outcome ->
+                    val done = buildList {
+                        if (outcome.doorLocked) add("door locked")
+                        if (outcome.roomsSet.isNotEmpty()) {
+                            add(if (outcome.roomsSet.size == 1) "1 room set" else "${outcome.roomsSet.size} rooms set")
+                        }
+                    }
+                    _sceneResult.value = when {
+                        outcome.errors.isEmpty() -> "${scene.name}: ${done.joinToString(", ").ifEmpty { "done" }}"
+                        else -> "${scene.name}: ${outcome.errors.joinToString("; ")}"
+                    }
+                }
+                .onFailure { e -> _commandError.value = "Couldn't run ${scene.name}: ${e.message}" }
+            _sceneBusy.value = null
+            refresh()
+        }
+    }
+
+    fun clearSceneResult() {
+        _sceneResult.value = null
+    }
+
+    /** Hearts for everyone else's phone, and a shower here to show they went. */
+    fun sendHearts() {
+        _heartsRain.update { it + 1 }
+        viewModelScope.launch {
+            runCatching { house.sendHearts() }
+                .onSuccess { prefs.recordHeartsSent(it) }
+                .onFailure { e -> Log.w(TAG, "Hearts didn't send", e) }
+        }
+    }
+
+    fun loadHistory(serial: String) {
+        viewModelScope.launch {
+            runCatching { house.history(serial) }
+                .onSuccess { history -> _history.update { it + (serial to history) } }
+                .onFailure { e -> Log.w(TAG, "History for $serial failed", e) }
+        }
+    }
+
+    fun setNotify(category: NotifyCategory, on: Boolean) {
+        viewModelScope.launch { prefs.setNotify(category, on) }
     }
 
     fun dismissCommandError() {

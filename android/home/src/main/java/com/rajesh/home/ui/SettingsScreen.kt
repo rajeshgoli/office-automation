@@ -34,6 +34,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -59,6 +61,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rajesh.home.BuildConfig
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseZone
+import com.rajesh.home.data.NotifyCategory
 import com.rajesh.home.data.QuickOn
 import com.rajesh.home.data.RoomMode
 import com.rajesh.home.data.TempUnit
@@ -76,6 +79,7 @@ fun SettingsScreen(
     val unit by viewModel.unit.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
     val quickOn by viewModel.quickOn.collectAsState()
+    val notifyOff by viewModel.notifyOff.collectAsState()
     var editingSerial by rememberSaveable { mutableStateOf<String?>(null) }
 
     val zones = snapshot?.zones.orEmpty()
@@ -131,6 +135,36 @@ fun SettingsScreen(
                     "to turn it on or off.",
             )
         }
+
+        GroupTitle("Notifications")
+        Group {
+            NotifyCategory.entries.forEachIndexed { index, category ->
+                if (index > 0) RowDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(category.label, fontSize = 17.sp, color = HomeColors.Label)
+                        Text(category.detail, fontSize = 14.sp, color = HomeColors.Secondary)
+                    }
+                    Switch(
+                        checked = category !in notifyOff,
+                        onCheckedChange = { on -> viewModel.setNotify(category, on) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = HomeColors.Locked,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = HomeColors.TileRaised,
+                            uncheckedBorderColor = Color.Transparent,
+                        ),
+                    )
+                }
+            }
+        }
+        GroupFooter("Checked about every 15 minutes, even with the app closed. Only on this phone.")
 
         GroupTitle("This phone")
         Group {

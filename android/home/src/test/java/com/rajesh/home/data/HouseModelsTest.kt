@@ -99,4 +99,44 @@ class HouseModelsTest {
         assertNull(lock.locked)
         assertEquals("login failed", lock.error)
     }
+
+    @Test
+    fun parsesScenesAlertsPollenAndHearts() {
+        val house = json.decodeFromString(
+            HouseSnapshot.serializer(),
+            """
+            {
+              "enabled": true, "zones": [],
+              "scenes": [{"id": "goodnight", "name": "Goodnight"}],
+              "alerts": [{"id": "door:1700000000", "kind": "door_unlocked", "zone_serial": null,
+                          "title": "Front door is unlocked", "body": "Unlocked since 10:02 PM.",
+                          "since": 1700000000.5}],
+              "pollen": {"date": "2026-04-03", "updated_at": 1.0,
+                         "types": [{"code": "TREE", "name": "Tree", "index": 4, "category": "High", "in_season": true},
+                                   {"code": "WEED", "name": "Weed", "index": null, "category": null, "in_season": false}],
+                         "plants": []},
+              "hearts": {"id": 1700000000123, "sent_at": 1700000000.123}
+            }
+            """.trimIndent(),
+        )
+        assertEquals("Goodnight", house.scenes.single().name)
+        assertEquals(NotifyCategory.Door, NotifyCategory.forKind(house.alerts.single().kind))
+        assertEquals(4, house.pollen?.types?.first()?.index)
+        assertNull(house.pollen?.types?.last()?.index)
+        assertEquals(1700000000123L, house.hearts?.id)
+    }
+
+    @Test
+    fun parsesZoneHistory() {
+        val history = json.decodeFromString(
+            ZoneHistory.serializer(),
+            """
+            {"serial": "Z", "hours": 24, "target_temp_f": 69, "mode": "heat",
+             "points": [{"at": 1.0, "temp_c": 20.5, "humidity": 41.0, "co2_ppm": 812.5}],
+             "actions": [{"at": 2.0, "action": "heat"}]}
+            """.trimIndent(),
+        )
+        assertEquals(20.5, history.points.single().tempC!!, 0.0)
+        assertEquals("heat", history.actions.single().action)
+    }
 }
