@@ -13,7 +13,6 @@ import com.rajesh.home.data.DeviceNotAuthorizedException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
-import com.rajesh.home.data.HouseGroup
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.QuickOn
 import com.rajesh.home.data.RoomMode
@@ -196,12 +195,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         sendRoom(zone, mode = preset.roomMode, targetTempF = preset.targetTempF)
     }
 
-    /** Turns every room in [group] on to its one-tap setting, or off. Rooms already there are left alone. */
-    fun setGroup(group: HouseGroup, on: Boolean) {
+    /**
+     * Runs exactly the rooms in [serials]: off rooms in it turn on to their
+     * one-tap setting, on rooms outside it turn off, the rest are left alone.
+     */
+    fun selectArea(serials: Collection<String>) {
         val zones = _snapshot.value?.zones ?: return
-        zones.filter { it.serial in group.serials }.forEach { zone ->
-            val current = _pending.value[zone.serial]?.mode ?: zone.settings.roomMode
-            if (on == (current == RoomMode.Off)) toggleRoom(zone)
+        zones.forEach { zone ->
+            val on = (_pending.value[zone.serial]?.mode ?: zone.settings.roomMode) != RoomMode.Off
+            if (on != (zone.serial in serials)) toggleRoom(zone)
         }
     }
 

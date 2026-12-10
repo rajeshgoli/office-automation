@@ -14,6 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bed
 import androidx.compose.material.icons.rounded.Bedtime
@@ -97,7 +106,8 @@ fun SceneTile(scene: HouseScene, busy: Boolean, enabled: Boolean, onRun: () -> U
     }
 }
 
-private fun groupIcon(group: HouseGroup): ImageVector {
+private fun groupIcon(group: HouseGroup?): ImageVector {
+    group ?: return Icons.Rounded.PowerSettingsNew
     val words = (group.id + " " + group.name).lowercase()
     return when {
         "bed" in words -> Icons.Rounded.Bed
@@ -107,84 +117,182 @@ private fun groupIcon(group: HouseGroup): ImageVector {
     }
 }
 
+/** One choice in the area picker: a group of rooms, or everything off. */
+data class AreaChoice(val id: String, val name: String, val group: HouseGroup?, val rooms: List<String>)
+
 /**
- * Rooms turned on or off together, a sibling of the scene tiles. [onCount] of
- * [roomCount] rooms are on now; On brings the rest to their one-tap setting.
+ * Which part of the house runs, as one control: Off, or one group of rooms
+ * with every other room off. [currentId] is the choice matching the rooms on
+ * now, null for any other mix; [suggestedId] is the server's suggestion for
+ * this time of day.
  */
 @Composable
-fun GroupTile(
-    group: HouseGroup,
+fun AreaTile(
+    choices: List<AreaChoice>,
+    currentId: String?,
+    suggestedId: String?,
     onCount: Int,
-    roomCount: Int,
     direction: String?,
-    onSet: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
+    onOpen: () -> Unit,
+    onPick: (AreaChoice) -> Unit,
 ) {
-    val allOn = onCount == roomCount
-    val onColor = directionColor(direction)
-    Tile(modifier = modifier) {
+    val current = choices.firstOrNull { it.id == currentId }
+    val suggested = choices.firstOrNull { it.id == suggestedId }?.takeIf { it.id != currentId }
+    val running = onCount > 0
+    Tile(modifier = Modifier.fillMaxWidth(), onClick = onOpen) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .background(if (onCount > 0) onColor else HomeColors.TileRaised),
+                        .background(if (running) directionColor(direction) else HomeColors.TileRaised),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        groupIcon(group),
+                        groupIcon(current?.group),
                         contentDescription = null,
-                        tint = if (onCount > 0) Color.White else HomeColors.Secondary,
+                        tint = if (running) Color.White else HomeColors.Secondary,
                         modifier = Modifier.size(21.dp),
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        group.name,
+                        when {
+                            current != null -> current.name
+                            onCount == 1 -> "1 room on"
+                            else -> "$onCount rooms on"
+                        },
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = HomeColors.Label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         when {
-                            onCount == 0 -> "Off"
-                            allOn -> if (roomCount == 1) "On" else "All on"
-                            else -> "$onCount of $roomCount on"
+                            !running -> "Heating and cooling are off"
+                            direction == "cool" -> "Cooling the house"
+                            else -> "Heating the house"
                         },
                         fontSize = 13.sp,
                         color = HomeColors.Secondary,
                     )
                 }
+                Icon(Icons.Rounded.ChevronRight, contentDescription = "Change", tint = HomeColors.Secondary)
             }
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GroupButton("On", lit = allOn, modifier = Modifier.weight(1f)) { onSet(true) }
-                GroupButton("Off", lit = onCount == 0, modifier = Modifier.weight(1f)) { onSet(false) }
+            if (suggested != null) {
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(CircleShape)
+                        .background(HomeColors.TileRaised)
+                        .clickable { onPick(suggested) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "Suggested now: ${suggested.name}",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = HomeColors.Label,
+                    )
+                }
             }
         }
     }
 }
 
+/** The area choices, full names and the rooms each turns on. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun GroupButton(label: String, lit: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier = modifier
-            .height(36.dp)
-            .clip(CircleShape)
-            .background(if (lit) HomeColors.TileActive else HomeColors.TileRaised)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
+fun AreaSheet(
+    choices: List<AreaChoice>,
+    currentId: String?,
+    suggestedId: String?,
+    direction: String?,
+    onPick: (AreaChoice) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = HomeColors.Tile,
+        contentColor = HomeColors.Label,
     ) {
-        Text(
-            label,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (lit) HomeColors.LabelDark else HomeColors.Label,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        ) {
+            Text(
+                if (direction == "cool") "Where should it be cool?" else "Where should it be warm?",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
+            )
+            Text(
+                "Rooms not in your choice turn off.",
+                fontSize = 14.sp,
+                color = HomeColors.Secondary,
+                modifier = Modifier.padding(start = 8.dp, bottom = 12.dp),
+            )
+            choices.forEach { choice ->
+                val selected = choice.id == currentId
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) HomeColors.TileRaised else Color.Transparent)
+                        .clickable { onPick(choice) }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (selected && choice.group != null) directionColor(direction) else HomeColors.TileRaised,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            groupIcon(choice.group),
+                            contentDescription = null,
+                            tint = if (selected && choice.group != null) Color.White else HomeColors.Label,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(choice.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            if (choice.id == suggestedId) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "SUGGESTED",
+                                    fontSize = 11.sp,
+                                    letterSpacing = 0.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = HomeColors.Auto,
+                                )
+                            }
+                        }
+                        Text(
+                            if (choice.group == null) "Every room off" else choice.rooms.joinToString(", "),
+                            fontSize = 13.sp,
+                            color = HomeColors.Secondary,
+                        )
+                    }
+                    if (selected) {
+                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = HomeColors.Label)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -211,6 +211,9 @@ pub struct HomeGroupConfig {
     pub name: String,
     /// Kumo zone names, case-insensitive. Empty means every room.
     pub rooms: Vec<String>,
+    /// Local times the apps suggest this group, e.g. `21:30-06:00`. Empty:
+    /// never suggested.
+    pub hours: String,
 }
 
 /// A one-tap scene: set some rooms and optionally lock the front door.

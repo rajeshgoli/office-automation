@@ -77,6 +77,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var openSerial by rememberSaveable { mutableStateOf<String?>(null) }
+    var areaOpen by rememberSaveable { mutableStateOf(false) }
 
     // Poll only while the screen is visible.
     LaunchedEffect(lifecycleOwner) {
@@ -242,18 +243,19 @@ fun HomeScreen(
                 }
             }
 
-            // Rooms turned on or off together sit with the scenes: one tap for
-            // a part of the house.
-            current.groups.forEach { group ->
-                val rooms = current.zones.filter { it.serial in group.serials }
-                val wide = current.groups.size % 2 == 1 && group == current.groups.last()
-                item(key = "group-${group.id}", span = { GridItemSpan(if (wide) maxLineSpan else 1) }) {
-                    GroupTile(
-                        group = group,
-                        onCount = rooms.count { modeOf(it) != RoomMode.Off },
-                        roomCount = rooms.size,
+            // Which part of the house runs: one control beside the scenes.
+            if (current.groups.isNotEmpty()) {
+                val choices = areaChoices(current, roomNames)
+                val onSerials = current.zones.filter { modeOf(it) != RoomMode.Off }.map { it.serial }.toSet()
+                fullWidth("area") {
+                    AreaTile(
+                        choices = choices,
+                        currentId = currentArea(choices, onSerials),
+                        suggestedId = current.suggestedGroup,
+                        onCount = onSerials.size,
                         direction = current.direction,
-                        onSet = { on -> viewModel.setGroup(group, on) },
+                        onOpen = { areaOpen = true },
+                        onPick = { choice -> viewModel.selectArea(choice.group?.serials.orEmpty()) },
                     )
                 }
             }
@@ -297,6 +299,22 @@ fun HomeScreen(
             )
         }
 
+        if (current != null && areaOpen) {
+            val choices = areaChoices(current, roomNames)
+            val onSerials = current.zones.filter { modeOf(it) != RoomMode.Off }.map { it.serial }.toSet()
+            AreaSheet(
+                choices = choices,
+                currentId = currentArea(choices, onSerials),
+                suggestedId = current.suggestedGroup,
+                direction = current.direction,
+                onPick = { choice ->
+                    viewModel.selectArea(choice.group?.serials.orEmpty())
+                    areaOpen = false
+                },
+                onDismiss = { areaOpen = false },
+            )
+        }
+
         HeartsRain(heartsRain, viewModel::claimHeartsRain)
     }
 }
@@ -308,3 +326,14 @@ private fun LazyGridScope.fullWidth(key: String, content: @Composable () -> Unit
 /** The snapshot with this phone's names for rooms in place of the heat pumps' own. */
 fun HouseSnapshot.withRoomNames(names: Map<String, String>): HouseSnapshot =
     if (names.isEmpty()) this else copy(zones = zones.map { zone -> names[zone.serial]?.let { zone.copy(name = it) } ?: zone })
+
+/** Off, then the server's groups, each with its rooms by this phone's names. */
+private fun areaChoices(house: HouseSnapshot, roomNames: Map<String, String>): List<AreaChoice> {
+    val names = house.zones.associate { it.serial to (roomNames[it.serial] ?: it.name) }
+    return listOf(AreaChoice("off", "Off", null, emptyList())) +
+        house.groups.map { group -> AreaChoice(group.id, group.name, group, group.serials.mapNotNull { names[it] }) }
+}
+
+/** The choice whose rooms are exactly the rooms on now: off when none are, null for any other mix. */
+private fun currentArea(choices: List<AreaChoice>, onSerials: Set<String>): String? =
+    choices.firstOrNull { (it.group?.serials?.toSet() ?: emptySet()) == onSerials }?.id

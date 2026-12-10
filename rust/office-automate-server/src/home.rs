@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{Datelike, Local};
+use chrono::{Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
@@ -341,6 +341,57 @@ fn group_views(
         .collect()
 }
 
+fn minutes_of_day(time: &chrono::DateTime<Local>) -> u32 {
+    time.hour() * 60 + time.minute()
+}
+
+/// Minutes past midnight for `HH:MM`.
+fn parse_clock(value: &str) -> Option<u32> {
+    let (hours, minutes) = value.trim().split_once(':')?;
+    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+/// Whether `minute` falls in `HH:MM-HH:MM`, which may run past midnight.
+fn in_hours(hours: &str, minute: u32) -> bool {
+    let Some((start, end)) = hours.split_once('-') else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (parse_clock(start), parse_clock(end)) else {
+        return false;
+    };
+    if start <= end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// The group whose hours cover now, or `off` when the rooms already average
+/// nearer warm than cold while the house heats (nearer cool than hot while
+/// it cools).
+fn suggest_group(
+    groups: &[crate::config::HomeGroupConfig],
+    minute: u32,
+    direction: Option<HouseDirection>,
+    average_f: Option<f64>,
+) -> Option<String> {
+    let group = groups
+        .iter()
+        .find(|group| !group.id.trim().is_empty() && in_hours(&group.hours, minute))?;
+    let middle = (COLD_F + HOT_F) / 2.0;
+    let comfortable = match (direction, average_f) {
+        (Some(HouseDirection::Heat), Some(average_f)) => average_f > middle,
+        (Some(HouseDirection::Cool), Some(average_f)) => average_f < middle,
+        _ => false,
+    };
+    Some(if comfortable {
+        "off".to_string()
+    } else {
+        group.id.clone()
+    })
+}
+
 /// A one-tap scene as the apps list it.
 #[derive(Debug, Clone, Serialize)]
 pub struct HomeSceneView {
@@ -435,6 +486,9 @@ pub struct HomeSnapshot {
     pub groups: Vec<HomeGroupView>,
     /// Whether the house is heating or cooling; absent before the first pass.
     pub direction: Option<HouseDirection>,
+    /// The group the apps suggest now (`off` when the house is comfortable
+    /// already); absent when no group's hours cover now.
+    pub suggested_group: Option<String>,
     /// Conditions the phones notify on, once per id.
     pub alerts: Vec<HomeAlert>,
     /// Today's outdoor pollen; absent without a pollen API key or before the
@@ -573,6 +627,7 @@ impl HomeState {
                 tracing::warn!("failed to read home actions: {error:#}");
                 Vec::new()
             });
+        let average_f = self.average_temp_f(now);
         let inner = self.read();
         let paired: HashMap<String, String> = inner
             .settings
@@ -653,6 +708,12 @@ impl HomeState {
                 .collect(),
             groups,
             direction: inner.direction,
+            suggested_group: suggest_group(
+                &self.config.groups,
+                minutes_of_day(&Local::now()),
+                inner.direction,
+                average_f,
+            ),
             alerts,
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
@@ -2362,6 +2423,7 @@ mod tests {
             id: id.into(),
             name: String::new(),
             rooms: rooms.iter().map(|room| room.to_string()).collect(),
+            hours: String::new(),
         };
         config.groups = vec![
             group("all", &[]),
@@ -2374,6 +2436,38 @@ mod tests {
         assert_eq!(groups[0].name, "all");
         assert_eq!(groups[0].serials, vec!["B", "A"]);
         assert_eq!(groups[1].serials, vec!["A"]);
+    }
+
+    #[test]
+    fn the_group_for_the_time_of_day_is_suggested() {
+        let group = |id: &str, hours: &str| crate::config::HomeGroupConfig {
+            id: id.into(),
+            hours: hours.into(),
+            ..Default::default()
+        };
+        let groups = vec![
+            group("living", "06:00-18:00"),
+            group("house", "18:00-21:30"),
+            group("bedrooms", "21:30-06:00"),
+            group("guests", ""),
+        ];
+        let at = |clock: &str| parse_clock(clock).unwrap();
+        let heat = Some(HouseDirection::Heat);
+        let suggest = |minute, average| suggest_group(&groups, minute, heat, average);
+        assert_eq!(suggest(at("07:00"), Some(66.0)).as_deref(), Some("living"));
+        assert_eq!(suggest(at("19:00"), Some(66.0)).as_deref(), Some("house"));
+        assert_eq!(
+            suggest(at("23:00"), Some(66.0)).as_deref(),
+            Some("bedrooms")
+        );
+        assert_eq!(suggest(at("02:00"), None).as_deref(), Some("bedrooms"));
+        // Warm already while the house heats: nothing needs to run.
+        assert_eq!(suggest(at("23:00"), Some(77.0)).as_deref(), Some("off"));
+        assert_eq!(
+            suggest_group(&groups[3..], at("12:00"), heat, Some(66.0)),
+            None
+        );
+        assert!(!in_hours("25:00-06:00", at("02:00")));
     }
 
     #[test]

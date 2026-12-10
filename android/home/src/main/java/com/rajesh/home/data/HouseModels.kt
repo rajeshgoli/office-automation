@@ -23,6 +23,8 @@ data class HouseSnapshot(
     val groups: List<HouseGroup> = emptyList(),
     /** "heat" or "cool": one outdoor unit serves every room, so they all go one way. */
     val direction: String? = null,
+    /** The group (or "off") suggested for this time of day; absent when none is. */
+    @SerialName("suggested_group") val suggestedGroup: String? = null,
     /** Conditions worth a notification; a phone notifies once per id. */
     val alerts: List<HouseAlert> = emptyList(),
     /** Today's outdoor pollen; absent without a pollen API key. */
