@@ -12,7 +12,6 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
-import android.os.ParcelUuid
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -67,7 +66,17 @@ enum class HatchSound(val id: Int, val label: String) {
     }
 }
 
-class NightlightUnreachableException(message: String) : Exception(message)
+open class NightlightUnreachableException(message: String) : Exception(message)
+
+/** A Bluetooth device seen while looking for the nightlight. */
+data class NearbyDevice(val name: String?, val address: String, val rssi: Int)
+
+/** Nothing looked like the nightlight; [nearby] lists what was seen, strongest first, to pick from. */
+class NightlightNotFoundException(val nearby: List<NearbyDevice>) :
+    NightlightUnreachableException("Couldn't tell which device is the nightlight")
+
+/** The chosen device has no Hatch Rest controls. */
+class NotANightlightException : NightlightUnreachableException("That device isn't a Hatch Rest")
 
 /**
  * The original (Bluetooth-only) Hatch Rest, driven straight from this phone.
@@ -86,6 +95,8 @@ class HatchRest(context: Context, private val scope: CoroutineScope) {
     private var pendingWrite: CompletableDeferred<Boolean>? = null
     private var pendingRead: CompletableDeferred<ByteArray?>? = null
     private var idleClose: Job? = null
+    /** Services were listed on the last connect, so missing Hatch ones mean the wrong device. */
+    @Volatile private var servicesFound = false
 
     private val adapter get() = appContext.getSystemService(BluetoothManager::class.java)?.adapter
 
@@ -118,42 +129,66 @@ class HatchRest(context: Context, private val scope: CoroutineScope) {
         disconnect()
         val bluetooth = adapter ?: throw NightlightUnreachableException("This phone has no Bluetooth")
         if (!bluetooth.isEnabled) throw NightlightUnreachableException("Bluetooth is off")
-        val device = scan(knownAddress)
-            ?: throw NightlightUnreachableException("The nightlight isn't in range")
+        val device = alreadyConnected(knownAddress) ?: scan(knownAddress)
         val connected = CompletableDeferred<Boolean>()
         ready = connected
+        servicesFound = false
         gatt = device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
         val ok = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { connected.await() } ?: false
         if (!ok || tx == null || feedback == null) {
+            val wrongDevice = servicesFound
             disconnect()
+            if (wrongDevice) throw NotANightlightException()
             throw NightlightUnreachableException("Couldn't connect to the nightlight")
         }
         scheduleIdleClose()
         return device.address
     }
 
-    private suspend fun scan(knownAddress: String?): BluetoothDevice? {
-        val scanner = adapter?.bluetoothLeScanner ?: return null
+    /**
+     * The nightlight while another app (the Hatch app) holds it: a connected
+     * device stops advertising, but this app can share the connection.
+     */
+    private fun alreadyConnected(knownAddress: String?): BluetoothDevice? {
+        val manager = appContext.getSystemService(BluetoothManager::class.java) ?: return null
+        return runCatching { manager.getConnectedDevices(BluetoothProfile.GATT) }.getOrDefault(emptyList())
+            .firstOrNull { device ->
+                if (knownAddress != null) {
+                    device.address.equals(knownAddress, ignoreCase = true)
+                } else {
+                    looksLikeHatch(runCatching { device.name }.getOrNull(), device.address, emptyList())
+                }
+            }
+    }
+
+    private suspend fun scan(knownAddress: String?): BluetoothDevice {
+        val scanner = adapter?.bluetoothLeScanner ?: throw NightlightUnreachableException("Bluetooth is off")
         val found = CompletableDeferred<BluetoothDevice>()
+        val seen = java.util.concurrent.ConcurrentHashMap<String, NearbyDevice>()
         val scanCallback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val address = result.device.address
-                val advertisesRest = result.scanRecord?.serviceUuids?.contains(ParcelUuid(ADVERTISING_SERVICE)) == true
+                val name = result.scanRecord?.deviceName ?: runCatching { result.device.name }.getOrNull()
+                seen[address] = NearbyDevice(name, address, result.rssi)
+                val uuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
                 val matches = if (knownAddress != null) {
                     address.equals(knownAddress, ignoreCase = true)
                 } else {
-                    advertisesRest || address.uppercase().startsWith(HATCH_ADDRESS_PREFIX)
+                    looksLikeHatch(name, address, uuids)
                 }
                 if (matches) found.complete(result.device)
             }
         }
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanner.startScan(null, settings, scanCallback)
-        return try {
+        val device = try {
             withTimeoutOrNull(SCAN_TIMEOUT_MS) { found.await() }
         } finally {
             runCatching { scanner.stopScan(scanCallback) }
         }
+        return device ?: throw NightlightNotFoundException(
+            seen.values.sortedByDescending { it.rssi }.take(NEARBY_LIMIT),
+        )
     }
 
     private suspend fun write(command: String) {
@@ -231,6 +266,7 @@ class HatchRest(context: Context, private val scope: CoroutineScope) {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            servicesFound = status == BluetoothGatt.GATT_SUCCESS
             tx = gatt.getService(REST_SERVICE)?.getCharacteristic(TX_CHARACTERISTIC)
             feedback = gatt.getService(ADVERTISING_SERVICE)?.getCharacteristic(FEEDBACK_CHARACTERISTIC)
             ready?.complete(status == BluetoothGatt.GATT_SUCCESS && tx != null && feedback != null)
@@ -263,11 +299,22 @@ class HatchRest(context: Context, private val scope: CoroutineScope) {
         val REST_SERVICE: UUID = UUID.fromString("02240001-5efd-47eb-9c1a-de53f7a2b232")
         val TX_CHARACTERISTIC: UUID = UUID.fromString("02240002-5efd-47eb-9c1a-de53f7a2b232")
         private const val HATCH_ADDRESS_PREFIX = "F3:53:11"
-        private const val SCAN_TIMEOUT_MS = 10_000L
+        private const val SCAN_TIMEOUT_MS = 8_000L
+        private const val NEARBY_LIMIT = 12
         private const val CONNECT_TIMEOUT_MS = 15_000L
         private const val OPERATION_TIMEOUT_MS = 5_000L
         private const val COMMAND_SETTLE_MS = 250L
         private const val IDLE_CLOSE_MS = 30_000L
+
+        /** A Hatch by its name, its advertised services, or its maker's address block. */
+        fun looksLikeHatch(name: String?, address: String, serviceUuids: List<UUID>): Boolean {
+            val lower = name?.lowercase().orEmpty()
+            return "hatch" in lower ||
+                lower.startsWith("rest") ||
+                ADVERTISING_SERVICE in serviceUuids ||
+                REST_SERVICE in serviceUuids ||
+                address.uppercase().startsWith(HATCH_ADDRESS_PREFIX)
+        }
 
         private fun hex(value: Int): String = "%02X".format(value.coerceIn(0, 255))
 

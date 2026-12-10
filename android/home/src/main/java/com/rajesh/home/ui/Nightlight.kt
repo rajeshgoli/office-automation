@@ -128,6 +128,7 @@ fun NightlightSheet(
     onChange: (NightlightState) -> Unit,
     onSaveForGoodnight: (NightlightState) -> Unit,
     onRetry: () -> Unit,
+    onChoose: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -164,6 +165,38 @@ fun NightlightSheet(
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = HomeColors.Label)
                     }
+                } else if (ui.choices.isNotEmpty()) {
+                    Text(
+                        "Which one is the nightlight? The closest devices are first. This phone remembers your pick.",
+                        fontSize = 14.sp,
+                        color = HomeColors.Secondary,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    ui.choices.forEach { device ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                                .clickable { onChoose(device.address) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(device.name ?: "Unnamed device", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    when {
+                                        device.rssi > -60 -> "Very close"
+                                        device.rssi > -80 -> "Nearby"
+                                        else -> "Far away"
+                                    } + " · " + device.address,
+                                    fontSize = 13.sp,
+                                    color = HomeColors.Secondary,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    PillButton("Look again", onRetry)
                 } else {
                     Text(
                         "Be near the nightlight with Bluetooth on. If the Hatch app is open, close it first.",

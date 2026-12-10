@@ -357,6 +357,7 @@ fun HomeScreen(
                 onChange = viewModel::setNightlight,
                 onSaveForGoodnight = viewModel::saveNightlightForGoodnight,
                 onRetry = viewModel::refreshNightlight,
+                onChoose = viewModel::chooseNightlight,
                 onDismiss = { nightlightOpen = false },
             )
         }

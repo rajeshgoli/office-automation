@@ -48,4 +48,13 @@ class HatchRestTest {
         assertFalse(HatchRest.parseFeedback(bytes)!!.on)
         assertNull(HatchRest.parseFeedback(byteArrayOf(0x50, 0x01)))
     }
+
+    @Test
+    fun recognisesAHatchByNameOrService() {
+        assertTrue(HatchRest.looksLikeHatch("Hatch Rest", "AA:BB:CC:DD:EE:FF", emptyList()))
+        assertTrue(HatchRest.looksLikeHatch("Rest", "AA:BB:CC:DD:EE:FF", emptyList()))
+        assertTrue(HatchRest.looksLikeHatch(null, "AA:BB:CC:DD:EE:FF", listOf(HatchRest.ADVERTISING_SERVICE)))
+        assertFalse(HatchRest.looksLikeHatch("Pixel Buds", "AA:BB:CC:DD:EE:FF", emptyList()))
+        assertFalse(HatchRest.looksLikeHatch("Forest TV", "AA:BB:CC:DD:EE:FF", emptyList()))
+    }
 }

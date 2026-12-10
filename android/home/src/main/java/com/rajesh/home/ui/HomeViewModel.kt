@@ -11,6 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import com.rajesh.home.data.NightlightState
 import com.rajesh.home.data.HatchRest
+import com.rajesh.home.data.NotANightlightException
+import com.rajesh.home.data.NightlightNotFoundException
+import com.rajesh.home.data.NearbyDevice
 import com.rajesh.home.data.NotifyCategory
 import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
@@ -293,6 +296,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** The device the user picked from the nearby list. */
+    fun chooseNightlight(address: String) {
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch {
+            prefs.setNightlightAddress(address)
+            _nightlight.update { it.copy(choices = emptyList()) }
+            runNightlight { hatch.read(address) }
+        }
+    }
+
     fun saveNightlightForGoodnight(state: NightlightState) {
         viewModelScope.launch { prefs.setNightlightGoodnight(state) }
     }
@@ -307,7 +320,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Nightlight failed", e)
-            _nightlight.update { it.copy(busy = false, error = e.message ?: "The nightlight didn't answer") }
+            // A remembered device that's gone or wrong is forgotten, so the
+            // next try looks again.
+            if (e is NightlightNotFoundException || e is NotANightlightException) prefs.clearNightlightAddress()
+            _nightlight.update {
+                it.copy(
+                    busy = false,
+                    error = e.message ?: "The nightlight didn't answer",
+                    choices = (e as? NightlightNotFoundException)?.nearby.orEmpty(),
+                )
+            }
         }
     }
 
@@ -398,4 +420,6 @@ data class NightlightUi(
     val reached: Boolean = false,
     val busy: Boolean = false,
     val error: String? = null,
+    /** Devices seen when none looked like the nightlight, for the user to pick. */
+    val choices: List<NearbyDevice> = emptyList(),
 )

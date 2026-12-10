@@ -177,6 +177,10 @@ class HomePreferences(private val context: Context) {
         context.homePrefs.edit { it[Keys.NIGHTLIGHT_ADDRESS] = address }
     }
 
+    suspend fun clearNightlightAddress() {
+        context.homePrefs.edit { it.remove(Keys.NIGHTLIGHT_ADDRESS) }
+    }
+
     /** What Goodnight sets the nightlight to on this phone. */
     val nightlightGoodnight: Flow<NightlightState> = context.homePrefs.data.map { prefs ->
         prefs[Keys.NIGHTLIGHT_GOODNIGHT]
