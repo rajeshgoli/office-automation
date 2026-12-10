@@ -13,6 +13,7 @@ import com.rajesh.home.data.DeviceNotAuthorizedException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
+import com.rajesh.home.data.HouseGroup
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.QuickOn
 import com.rajesh.home.data.RoomMode
@@ -193,6 +194,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val preset = quickOnFor(zone)
         _pending.update { it + (zone.serial to PendingRoom(preset.roomMode, preset.targetTempF)) }
         sendRoom(zone, mode = preset.roomMode, targetTempF = preset.targetTempF)
+    }
+
+    /** Turns every room in [group] on to its one-tap setting, or off. Rooms already there are left alone. */
+    fun setGroup(group: HouseGroup, on: Boolean) {
+        val zones = _snapshot.value?.zones ?: return
+        zones.filter { it.serial in group.serials }.forEach { zone ->
+            val current = _pending.value[zone.serial]?.mode ?: zone.settings.roomMode
+            if (on == (current == RoomMode.Off)) toggleRoom(zone)
+        }
     }
 
     fun setUnit(unit: TempUnit) {

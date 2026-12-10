@@ -236,11 +236,56 @@ pub struct Hearts {
     pub sent_at: f64,
 }
 
+/// Resolves configured groups against the rooms Kumo reports. A group with
+/// no room it can find is left out.
+fn group_views(
+    groups: &[crate::config::HomeGroupConfig],
+    zones: &[HomeZoneView],
+) -> Vec<HomeGroupView> {
+    groups
+        .iter()
+        .filter(|group| !group.id.trim().is_empty())
+        .filter_map(|group| {
+            let serials: Vec<String> = zones
+                .iter()
+                .filter(|view| {
+                    group.rooms.is_empty()
+                        || group
+                            .rooms
+                            .iter()
+                            .any(|room| room.trim().eq_ignore_ascii_case(view.zone.name.trim()))
+                })
+                .map(|view| view.zone.serial.clone())
+                .collect();
+            if serials.is_empty() {
+                return None;
+            }
+            Some(HomeGroupView {
+                id: group.id.clone(),
+                name: if group.name.trim().is_empty() {
+                    group.id.clone()
+                } else {
+                    group.name.clone()
+                },
+                serials,
+            })
+        })
+        .collect()
+}
+
 /// A one-tap scene as the apps list it.
 #[derive(Debug, Clone, Serialize)]
 pub struct HomeSceneView {
     pub id: String,
     pub name: String,
+}
+
+/// A group of rooms as the apps list it, its rooms in app order.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HomeGroupView {
+    pub id: String,
+    pub name: String,
+    pub serials: Vec<String>,
 }
 
 /// What a scene did.
@@ -319,6 +364,7 @@ pub struct HomeSnapshot {
     /// Absent when no lock is configured.
     pub lock: Option<HomeLockView>,
     pub scenes: Vec<HomeSceneView>,
+    pub groups: Vec<HomeGroupView>,
     /// Conditions the phones notify on, once per id.
     pub alerts: Vec<HomeAlert>,
     /// Today's outdoor pollen; absent without a pollen API key or before the
@@ -474,7 +520,7 @@ impl HomeState {
             .into_iter()
             .map(|mac| self.sensor_view(&inner, &mac, paired.get(&mac).cloned(), now))
             .collect();
-        let zones = order_zones(&inner.zones, &self.config.zone_order)
+        let zones: Vec<HomeZoneView> = order_zones(&inner.zones, &self.config.zone_order)
             .into_iter()
             .map(|zone| {
                 let settings = inner
@@ -501,6 +547,7 @@ impl HomeState {
             })
             .collect();
 
+        let groups = group_views(&self.config.groups, &zones);
         HomeSnapshot {
             enabled: self.config.enabled,
             active_control_enabled: self.config.active_control_enabled,
@@ -534,6 +581,7 @@ impl HomeState {
                     },
                 })
                 .collect(),
+            groups,
             alerts,
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
@@ -2144,6 +2192,35 @@ mod tests {
         assert_eq!(snapshot.hearts, Some(hearts));
         assert_eq!(snapshot.scenes.len(), 1);
         assert_eq!(snapshot.scenes[0].name, "Goodnight");
+    }
+
+    #[test]
+    fn groups_list_their_rooms_in_app_order() {
+        let mut a = zone("off");
+        a.name = "Living room".into();
+        a.serial = "A".into();
+        let mut b = zone("off");
+        b.name = "Guest room".into();
+        b.serial = "B".into();
+        let (mut home, _dir) = test_home(vec![a, b], &[]);
+        let mut config = (*home.config).clone();
+        config.zone_order = vec!["guest room".into()];
+        let group = |id: &str, rooms: &[&str]| crate::config::HomeGroupConfig {
+            id: id.into(),
+            name: String::new(),
+            rooms: rooms.iter().map(|room| room.to_string()).collect(),
+        };
+        config.groups = vec![
+            group("all", &[]),
+            group("living", &["LIVING ROOM"]),
+            group("missing", &["Attic"]),
+        ];
+        home.config = Arc::new(config);
+        let groups = home.snapshot().groups;
+        assert_eq!(groups.len(), 2, "a group with no known room is left out");
+        assert_eq!(groups[0].name, "all");
+        assert_eq!(groups[0].serials, vec!["B", "A"]);
+        assert_eq!(groups[1].serials, vec!["A"]);
     }
 
     #[test]

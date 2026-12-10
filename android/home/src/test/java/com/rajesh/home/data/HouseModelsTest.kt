@@ -108,6 +108,7 @@ class HouseModelsTest {
             {
               "enabled": true, "zones": [],
               "scenes": [{"id": "goodnight", "name": "Goodnight"}],
+              "groups": [{"id": "bedrooms", "name": "Bedrooms", "serials": ["A", "B"]}],
               "alerts": [{"id": "door:1700000000", "kind": "door_unlocked", "zone_serial": null,
                           "title": "Front door is unlocked", "body": "Unlocked since 10:02 PM.",
                           "since": 1700000000.5}],
@@ -120,6 +121,7 @@ class HouseModelsTest {
             """.trimIndent(),
         )
         assertEquals("Goodnight", house.scenes.single().name)
+        assertEquals(listOf("A", "B"), house.groups.single().serials)
         assertEquals(NotifyCategory.Door, NotifyCategory.forKind(house.alerts.single().kind))
         assertEquals(4, house.pollen?.types?.first()?.index)
         assertNull(house.pollen?.types?.last()?.index)

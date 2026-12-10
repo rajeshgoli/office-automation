@@ -19,6 +19,8 @@ data class HouseSnapshot(
     val lock: HouseLock? = null,
     /** One-tap scenes such as Goodnight. */
     val scenes: List<HouseScene> = emptyList(),
+    /** Rooms turned on or off together, such as Bedrooms. */
+    val groups: List<HouseGroup> = emptyList(),
     /** Conditions worth a notification; a phone notifies once per id. */
     val alerts: List<HouseAlert> = emptyList(),
     /** Today's outdoor pollen; absent without a pollen API key. */
@@ -29,6 +31,14 @@ data class HouseSnapshot(
 
 @Serializable
 data class HouseScene(val id: String, val name: String)
+
+@Serializable
+data class HouseGroup(
+    val id: String,
+    val name: String,
+    /** Its rooms, in the household's order. */
+    val serials: List<String> = emptyList(),
+)
 
 @Serializable
 data class HouseAlert(

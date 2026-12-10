@@ -192,11 +192,25 @@ pub struct HomeConfig {
     pub sensors: Vec<HomeSensorConfig>,
     /// One-tap scenes in the apps, such as Goodnight.
     pub scenes: Vec<HomeSceneConfig>,
+    /// Rooms the apps turn on or off together, such as Bedrooms.
+    pub groups: Vec<HomeGroupConfig>,
     pub alerts: HomeAlertConfig,
     pub pollen: HomePollenConfig,
     /// Filled from the top-level `philips_home_access:` section.
     #[serde(skip)]
     pub lock: PhilipsHomeAccessConfig,
+}
+
+/// Rooms turned on or off together from one tile in the apps.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeGroupConfig {
+    /// URL-safe id, e.g. `bedrooms`.
+    pub id: String,
+    /// What the tile says.
+    pub name: String,
+    /// Kumo zone names, case-insensitive. Empty means every room.
+    pub rooms: Vec<String>,
 }
 
 /// A one-tap scene: set some rooms and optionally lock the front door.
@@ -308,6 +322,7 @@ impl Default for HomeConfig {
             zone_order: Vec::new(),
             sensors: Vec::new(),
             scenes: Vec::new(),
+            groups: Vec::new(),
             alerts: HomeAlertConfig::default(),
             pollen: HomePollenConfig::default(),
             lock: PhilipsHomeAccessConfig::default(),

@@ -2,6 +2,7 @@ package com.rajesh.home.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,9 +47,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rajesh.home.data.HousePollen
+import com.rajesh.home.data.HouseGroup
 import com.rajesh.home.data.HouseScene
 import com.rajesh.home.data.PollenLevel
 import com.rajesh.home.data.TempUnit
@@ -87,6 +90,66 @@ fun SceneTile(scene: HouseScene, busy: Boolean, enabled: Boolean, onRun: () -> U
                 Text(if (busy) "Running…" else "Tap to run", fontSize = 13.sp, color = HomeColors.Secondary)
             }
         }
+    }
+}
+
+/**
+ * Rooms turned on or off together. [onCount] of [roomCount] rooms are on now;
+ * On brings the rest to their one-tap setting.
+ */
+@Composable
+fun GroupTile(
+    group: HouseGroup,
+    onCount: Int,
+    roomCount: Int,
+    onSet: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val allOn = onCount == roomCount
+    Tile(modifier = modifier) {
+        Column {
+            Text(
+                group.name,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = HomeColors.Label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                when {
+                    onCount == 0 -> "Off"
+                    allOn -> if (roomCount == 1) "On" else "All on"
+                    else -> "$onCount of $roomCount on"
+                },
+                fontSize = 13.sp,
+                color = if (onCount == 0) HomeColors.Secondary else HomeColors.Auto,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GroupButton("On", lit = allOn, modifier = Modifier.weight(1f)) { onSet(true) }
+                GroupButton("Off", lit = onCount == 0, modifier = Modifier.weight(1f)) { onSet(false) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupButton(label: String, lit: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .clip(CircleShape)
+            .background(if (lit) HomeColors.TileActive else HomeColors.TileRaised)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (lit) HomeColors.LabelDark else HomeColors.Label,
+        )
     }
 }
 
