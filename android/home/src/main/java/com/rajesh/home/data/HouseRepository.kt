@@ -5,6 +5,7 @@ import com.rajesh.oa.core.net.HttpClientFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -26,6 +27,7 @@ class DeviceNotAuthorizedException(code: Int) :
 /** Client for the OA server's `/house` API. */
 class HouseRepository(private val settingsRepository: SettingsRepository) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    private val encoder = Json { encodeDefaults = true }
     private val httpClientFactory = HttpClientFactory(settingsRepository)
     @Volatile private var client: OkHttpClient? = null
     /** The credentials [client] was built with; pairing again replaces them. */
@@ -84,6 +86,18 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
     suspend fun setPlug(id: String, on: Boolean) {
         post("house/plugs/${encode(id)}", buildJsonObject { put("on", on) })
     }
+
+    /** Replaces every routine; returns them as saved, in time order. */
+    suspend fun saveRoutines(routines: List<HouseRoutine>): List<HouseRoutine> {
+        val body = buildJsonObject {
+            put("routines", encoder.encodeToJsonElement(ListSerializer(HouseRoutine.serializer()), routines))
+        }
+        val text = request("house/routines", body)
+        return json.decodeFromString(SavedRoutines.serializer(), text).routines
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class SavedRoutines(val routines: List<HouseRoutine> = emptyList())
 
     private suspend fun post(path: String, body: JsonObject) {
         request(path, body)

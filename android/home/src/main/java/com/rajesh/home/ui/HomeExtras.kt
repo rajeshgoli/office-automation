@@ -353,20 +353,47 @@ private fun PollenStat(level: PollenLevel) {
 
 // --- History -------------------------------------------------------------------
 
+/** Which reading the room's history chart shows. */
+enum class HistoryMetric(val title: String) {
+    Temperature("Temperature"),
+    Co2("CO₂"),
+    Dust("Dust (PM2.5)"),
+    Humidity("Humidity"),
+}
+
+/** The chart's points for [metric], in display units. */
+fun historyValues(history: ZoneHistory, metric: HistoryMetric, unit: TempUnit): List<Pair<Double, Double>> =
+    history.points.mapNotNull { point ->
+        when (metric) {
+            HistoryMetric.Temperature -> point.tempC?.let { if (unit == TempUnit.F) cToF(it) else it }
+            HistoryMetric.Co2 -> point.co2Ppm
+            HistoryMetric.Dust -> point.pm25
+            HistoryMetric.Humidity -> point.humidity
+        }?.let { point.at to it }
+    }
+
 /**
- * The room's temperature over the last day, with the set temperature dashed
- * and the stretches the unit was heating or cooling shaded.
+ * One reading over the last day. For temperature, the set temperature is
+ * dashed and the stretches the unit was heating or cooling are shaded.
  */
 @Composable
-fun HistoryChart(history: ZoneHistory, unit: TempUnit) {
-    val temps = history.points.mapNotNull { point -> point.tempC?.let { point.at to it } }
+fun HistoryChart(history: ZoneHistory, unit: TempUnit, metric: HistoryMetric = HistoryMetric.Temperature) {
+    val temps = historyValues(history, metric, unit)
     if (temps.size < 2) return
-    fun display(c: Double) = if (unit == TempUnit.F) cToF(c) else c
+    fun display(value: Double) = value
+    val isTemp = metric == HistoryMetric.Temperature
     val targetDisplay = if (unit == TempUnit.F) history.targetTempF.toDouble() else fToC(history.targetTempF.toDouble())
-    val showTarget = history.mode != "off"
-    val values = temps.map { display(it.second) }
-    val low = (values + if (showTarget) listOf(targetDisplay) else emptyList()).min() - 1.0
-    val high = (values + if (showTarget) listOf(targetDisplay) else emptyList()).max() + 1.0
+    val showTarget = isTemp && history.mode != "off"
+    val values = temps.map { it.second }
+    val pad = when (metric) {
+        HistoryMetric.Temperature -> 1.0
+        HistoryMetric.Co2 -> 50.0
+        HistoryMetric.Dust -> 2.0
+        HistoryMetric.Humidity -> 3.0
+    }
+    val low = ((values + if (showTarget) listOf(targetDisplay) else emptyList()).min() - pad)
+        .let { if (isTemp) it else it.coerceAtLeast(0.0) }
+    val high = (values + if (showTarget) listOf(targetDisplay) else emptyList()).max() + pad
     val end = System.currentTimeMillis() / 1000.0
     val start = end - history.hours * 3600.0
 
@@ -388,13 +415,25 @@ fun HistoryChart(history: ZoneHistory, unit: TempUnit) {
         }
     }
     openAt?.let { spans += Triple(it, end, openColor) }
+    if (!isTemp) spans.clear()
+    val range = when (metric) {
+        HistoryMetric.Temperature -> "%.0f° – %.0f°".format(values.min(), values.max())
+        HistoryMetric.Co2 -> "%.0f – %.0f ppm".format(values.min(), values.max())
+        HistoryMetric.Dust -> "%.0f – %.0f µg/m³".format(values.min(), values.max())
+        HistoryMetric.Humidity -> "%.0f – %.0f%%".format(values.min(), values.max())
+    }
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-            Text("Last ${history.hours} hours", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = HomeColors.Label)
+            Text(
+                "${metric.title} · last ${history.hours} hours",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = HomeColors.Label,
+            )
             Spacer(Modifier.weight(1f))
             Text(
-                "%.0f° – %.0f°".format(values.min(), values.max()),
+                range,
                 fontSize = 13.sp,
                 color = HomeColors.Secondary,
             )

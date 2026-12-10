@@ -26,6 +26,7 @@ import com.rajesh.home.ui.HomeScreen
 import com.rajesh.home.ui.HomeViewModel
 import com.rajesh.home.ui.LocalTempUnit
 import com.rajesh.home.ui.PairScreen
+import com.rajesh.home.ui.RoutinesScreen
 import com.rajesh.home.ui.SettingsScreen
 import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.oa.core.ui.theme.Background
@@ -80,7 +81,9 @@ private fun HomeApp() {
             screen == Screen.Settings -> SettingsScreen(
                 onBack = { screen = Screen.Home },
                 onPair = { screen = Screen.Pair },
+                onOpenRoutines = { screen = Screen.Routines },
             )
+            screen == Screen.Routines -> RoutinesScreen(onBack = { screen = Screen.Settings })
             screen == Screen.Pair -> PairScreen(
                 onPaired = { screen = Screen.Home },
                 onBack = { screen = Screen.Settings },
@@ -90,4 +93,4 @@ private fun HomeApp() {
     }
 }
 
-private enum class Screen { Home, Settings, Pair }
+private enum class Screen { Home, Settings, Pair, Routines }
