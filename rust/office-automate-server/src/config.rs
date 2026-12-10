@@ -158,7 +158,7 @@ impl Default for QingpingConfig {
 /// second Kumo site on the office account. Zone pairing, bands and the
 /// per-zone automation switch live in the database (edited from the Home tab);
 /// this only names the devices and the timing.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct HomeConfig {
     pub enabled: bool,
@@ -190,9 +190,105 @@ pub struct HomeConfig {
     /// Zones not named follow in Kumo's order.
     pub zone_order: Vec<String>,
     pub sensors: Vec<HomeSensorConfig>,
+    /// One-tap scenes in the apps, such as Goodnight.
+    pub scenes: Vec<HomeSceneConfig>,
+    pub alerts: HomeAlertConfig,
+    pub pollen: HomePollenConfig,
     /// Filled from the top-level `philips_home_access:` section.
     #[serde(skip)]
     pub lock: PhilipsHomeAccessConfig,
+}
+
+/// A one-tap scene: set some rooms and optionally lock the front door.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeSceneConfig {
+    /// URL-safe id, e.g. `goodnight`.
+    pub id: String,
+    /// What the button says.
+    pub name: String,
+    pub lock_door: bool,
+    pub rooms: Vec<HomeSceneRoomConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeSceneRoomConfig {
+    /// Kumo zone name, case-insensitive.
+    pub name: String,
+    /// off, auto, heat or cool.
+    pub mode: String,
+    /// Leave out to keep the room's current set temperature.
+    pub target_temp_f: Option<i64>,
+}
+
+/// When the house raises an alert for the phones to notify on.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeAlertConfig {
+    /// Local hours; night runs from `night_start_hour` to `night_end_hour`.
+    pub night_start_hour: u32,
+    pub night_end_hour: u32,
+    /// The front door has been unlocked this long at night.
+    pub door_unlocked_minutes: u64,
+    /// A room's CO2 at or above this is very stale; it clears below
+    /// `very_stale_clear_ppm`.
+    pub very_stale_ppm: i64,
+    pub very_stale_clear_ppm: i64,
+    /// A monitor's battery at or below this percent is low; it clears at
+    /// `battery_clear_percent`.
+    pub battery_low_percent: i64,
+    pub battery_clear_percent: i64,
+    /// A monitor silent this long is offline.
+    pub monitor_offline_minutes: u64,
+}
+
+impl Default for HomeAlertConfig {
+    fn default() -> Self {
+        Self {
+            night_start_hour: 22,
+            night_end_hour: 6,
+            door_unlocked_minutes: 10,
+            very_stale_ppm: 2000,
+            very_stale_clear_ppm: 1500,
+            battery_low_percent: 15,
+            battery_clear_percent: 25,
+            monitor_offline_minutes: 30,
+        }
+    }
+}
+
+/// Outdoor pollen from the Google Pollen API. Off without an API key.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HomePollenConfig {
+    pub api_key: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub refresh_minutes: u64,
+    /// A pollen type at or above this Universal Pollen Index (0-5; 4 is
+    /// High) raises an alert once a day.
+    pub alert_index: i64,
+}
+
+impl Default for HomePollenConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            latitude: 0.0,
+            longitude: 0.0,
+            refresh_minutes: 180,
+            alert_index: 4,
+        }
+    }
+}
+
+impl HomePollenConfig {
+    pub fn enabled(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    }
 }
 
 impl Default for HomeConfig {
@@ -211,6 +307,9 @@ impl Default for HomeConfig {
             min_action_interval_seconds: 10 * 60,
             zone_order: Vec::new(),
             sensors: Vec::new(),
+            scenes: Vec::new(),
+            alerts: HomeAlertConfig::default(),
+            pollen: HomePollenConfig::default(),
             lock: PhilipsHomeAccessConfig::default(),
         }
     }

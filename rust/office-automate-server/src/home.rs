@@ -12,7 +12,7 @@
 //! `home.manual_hold_minutes` before automation touches it again.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -26,12 +26,14 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 
 use crate::{
     config::{AppConfig, HomeConfig, MitsubishiConfig},
-    db::{self, HomeActionRow, HomeSensorRow},
+    db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
+    home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
     hvac::{
         HvacControlMode, HvacModeCommand, parse_kumo_adapter_status, read_kumo_site_zones,
         send_kumo_zone_command,
     },
     philips::{LockStatus, PhilipsClient},
+    pollen::{self, PollenToday},
     qingping::{QingpingReading, normalize_device_mac, payload_battery, payload_sample_timestamp},
 };
 
@@ -219,6 +221,56 @@ struct HomeInner {
     lock_updated_at: Option<f64>,
     lock_error: Option<String>,
     last_lock_command_at: Option<f64>,
+    /// When each alert condition that holds now began, by condition key.
+    alert_since: HashMap<String, f64>,
+    pollen: Option<PollenToday>,
+    pollen_error: Option<String>,
+    hearts: Option<Hearts>,
+}
+
+/// The last hearts someone sent: every other phone rains hearts once.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Hearts {
+    /// Unix milliseconds it was sent; newer hearts have a larger id.
+    pub id: i64,
+    pub sent_at: f64,
+}
+
+/// A one-tap scene as the apps list it.
+#[derive(Debug, Clone, Serialize)]
+pub struct HomeSceneView {
+    pub id: String,
+    pub name: String,
+}
+
+/// What a scene did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SceneOutcome {
+    pub rooms_set: Vec<String>,
+    pub door_locked: bool,
+    /// Parts that failed; the rest still ran.
+    pub errors: Vec<String>,
+}
+
+/// A room's last hours, for the graph in the room sheet.
+#[derive(Debug, Clone, Serialize)]
+pub struct ZoneHistory {
+    pub serial: String,
+    pub hours: u32,
+    /// Ten-minute averages from the paired monitor, oldest first. Empty for a
+    /// room without one.
+    pub points: Vec<HomeHistoryPoint>,
+    /// Heat, cool and off commands in the window, oldest first.
+    pub actions: Vec<HomeHistoryAction>,
+    pub target_temp_f: i64,
+    pub mode: ZoneMode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HomeHistoryAction {
+    /// Unix seconds.
+    pub at: f64,
+    pub action: String,
 }
 
 #[derive(Clone)]
@@ -233,6 +285,9 @@ pub struct HomeState {
     door_lock: Option<Arc<PhilipsClient>>,
     /// Serializes lock commands.
     door_lock_commands: Arc<AsyncMutex<()>>,
+    /// Unix seconds the server started; a monitor never heard from counts as
+    /// silent since then.
+    started_at: f64,
 }
 
 /// The front door lock as the Home tab shows it.
@@ -263,6 +318,13 @@ pub struct HomeSnapshot {
     pub max_target_temp_f: i64,
     /// Absent when no lock is configured.
     pub lock: Option<HomeLockView>,
+    pub scenes: Vec<HomeSceneView>,
+    /// Conditions the phones notify on, once per id.
+    pub alerts: Vec<HomeAlert>,
+    /// Today's outdoor pollen; absent without a pollen API key or before the
+    /// first fetch.
+    pub pollen: Option<PollenToday>,
+    pub hearts: Option<Hearts>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,6 +373,7 @@ impl HomeState {
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: door_lock_client(&config.home),
             door_lock_commands: Arc::new(AsyncMutex::new(())),
+            started_at: unix_now(),
         }
     }
 
@@ -388,6 +451,7 @@ impl HomeState {
 
     pub fn snapshot(&self) -> HomeSnapshot {
         let now = unix_now();
+        let alerts = self.current_alerts(now);
         let recent_actions = db::recent_home_actions(&self.database_path, RECENT_ACTION_LIMIT)
             .unwrap_or_else(|error| {
                 tracing::warn!("failed to read home actions: {error:#}");
@@ -456,6 +520,251 @@ impl HomeState {
                 error: inner.lock_error.clone(),
                 allow_unlock: self.config.lock.allow_unlock,
             }),
+            scenes: self
+                .config
+                .scenes
+                .iter()
+                .filter(|scene| !scene.id.trim().is_empty())
+                .map(|scene| HomeSceneView {
+                    id: scene.id.clone(),
+                    name: if scene.name.trim().is_empty() {
+                        scene.id.clone()
+                    } else {
+                        scene.name.clone()
+                    },
+                })
+                .collect(),
+            alerts,
+            pollen: inner.pollen.clone(),
+            hearts: inner.hearts,
+        }
+    }
+
+    /// The alert conditions that hold now, each with the time it began.
+    fn current_alerts(&self, now: f64) -> Vec<HomeAlert> {
+        let local = Local::now();
+        let clock = |at: f64| {
+            chrono::DateTime::from_timestamp(at as i64, 0)
+                .map(|at| at.with_timezone(&Local).format("%-I:%M %p").to_string())
+                .unwrap_or_default()
+        };
+        let mut inner = self.write();
+        let active: HashSet<String> = inner.alert_since.keys().cloned().collect();
+        let conditions = {
+            let inner = &*inner;
+            let stale_after = self.config.sensor_stale_seconds as f64;
+            let paired: HashMap<&str, &HomeZone> = inner
+                .zones
+                .iter()
+                .filter_map(|zone| {
+                    let mac = inner
+                        .settings
+                        .zones
+                        .get(&zone.serial)?
+                        .sensor_mac
+                        .as_deref()?;
+                    Some((mac, zone))
+                })
+                .collect();
+            let names: Vec<(String, Option<&HomeZone>)> = self
+                .sensor_macs()
+                .into_iter()
+                .map(|mac| {
+                    let zone = paired.get(mac.as_str()).copied();
+                    (mac, zone)
+                })
+                .collect();
+            let labels: Vec<String> = names
+                .iter()
+                .map(|(mac, zone)| match zone {
+                    Some(zone) => zone.name.clone(),
+                    None => self.sensor_view(inner, mac, None, now).name,
+                })
+                .collect();
+            let monitors = names
+                .iter()
+                .zip(labels.iter())
+                .map(|((mac, zone), label)| MonitorInput {
+                    mac,
+                    label,
+                    zone_serial: zone.map(|zone| zone.serial.as_str()),
+                    reading: inner.sensors.get(mac),
+                })
+                .collect();
+            let rooms = paired
+                .iter()
+                .map(|(mac, zone)| RoomInput {
+                    serial: &zone.serial,
+                    name: &zone.name,
+                    reading: inner
+                        .sensors
+                        .get(*mac)
+                        .filter(|reading| now - reading.received_at <= stale_after),
+                })
+                .collect();
+            let inputs = AlertInputs {
+                now,
+                local_hour: chrono::Timelike::hour(&local),
+                server_started_at: self.started_at,
+                door: inner.lock.as_ref().map(|lock| DoorInput {
+                    locked: lock.locked,
+                    state_changed_at: lock.state_changed_at,
+                }),
+                monitors,
+                rooms,
+                pollen: inner.pollen.as_ref(),
+                pollen_alert_index: self.config.pollen.alert_index,
+                clock: &clock,
+            };
+            home_alerts::evaluate(&self.config.alerts, &inputs, &active)
+        };
+        let keys: HashSet<&str> = conditions.iter().map(|alert| alert.key.as_str()).collect();
+        inner
+            .alert_since
+            .retain(|key, _| keys.contains(key.as_str()));
+        let mut alerts: Vec<HomeAlert> = conditions
+            .into_iter()
+            .map(|condition| {
+                let since = *inner
+                    .alert_since
+                    .entry(condition.key.clone())
+                    .or_insert(now);
+                HomeAlert {
+                    id: format!("{}:{}", condition.key, since as i64),
+                    kind: condition.kind,
+                    zone_serial: condition.zone_serial,
+                    title: condition.title,
+                    body: condition.body,
+                    since,
+                }
+            })
+            .collect();
+        alerts.sort_by(|a, b| a.since.total_cmp(&b.since));
+        alerts
+    }
+
+    /// Records hearts for the other phones to rain.
+    pub fn send_hearts(&self) -> Hearts {
+        let now = unix_now();
+        let hearts = Hearts {
+            id: (now * 1000.0) as i64,
+            sent_at: now,
+        };
+        self.write().hearts = Some(hearts);
+        hearts
+    }
+
+    /// Runs a configured scene: sets its rooms and locks the door if asked.
+    /// A part that fails is reported and the rest still run.
+    pub async fn run_scene(&self, id: &str) -> Result<SceneOutcome> {
+        let scene = self
+            .config
+            .scenes
+            .iter()
+            .find(|scene| scene.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown scene {id}"))?;
+        let label = if scene.name.trim().is_empty() {
+            scene.id.clone()
+        } else {
+            scene.name.clone()
+        };
+        let mut outcome = SceneOutcome::default();
+        for room in &scene.rooms {
+            let zone = self
+                .read()
+                .zones
+                .iter()
+                .find(|zone| zone.name.trim().eq_ignore_ascii_case(room.name.trim()))
+                .cloned();
+            let Some(zone) = zone else {
+                outcome.errors.push(format!("no room called {}", room.name));
+                continue;
+            };
+            let update = HomeZoneSettingsUpdate {
+                sensor_mac: None,
+                mode: Some(room.mode.clone()),
+                target_temp_f: room.target_temp_f,
+            };
+            let result = match self.update_zone_settings(&zone.serial, update) {
+                Ok(_) => self.apply_zone_now(&zone.serial).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => outcome.rooms_set.push(zone.name.clone()),
+                Err(error) => outcome.errors.push(format!("{}: {error:#}", zone.name)),
+            }
+        }
+        if scene.lock_door {
+            match self.command_door_lock(true, &label).await {
+                Ok(()) => outcome.door_locked = true,
+                Err(error) => outcome.errors.push(format!("front door: {error:#}")),
+            }
+        }
+        tracing::info!(
+            "scene {label}: rooms {:?}, door locked {}, errors {:?}",
+            outcome.rooms_set,
+            outcome.door_locked,
+            outcome.errors
+        );
+        Ok(outcome)
+    }
+
+    /// A room's last `hours`, from its paired monitor and the commands sent.
+    pub fn zone_history(&self, serial: &str, hours: u32) -> Result<ZoneHistory> {
+        let hours = hours.clamp(1, 72);
+        let settings = {
+            let inner = self.read();
+            if !inner.zones.iter().any(|zone| zone.serial == serial) {
+                bail!("unknown home zone {serial}");
+            }
+            inner
+                .settings
+                .zones
+                .get(serial)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let since = Local::now() - chrono::Duration::hours(hours as i64);
+        let since = since.format("%Y-%m-%d %H:%M:%S").to_string();
+        let points = match settings.sensor_mac.as_deref() {
+            Some(mac) => db::home_sensor_history(&self.database_path, mac, &since)?,
+            None => Vec::new(),
+        };
+        let actions = db::home_actions_since(&self.database_path, serial, &since)?
+            .into_iter()
+            .filter_map(|row| {
+                Some(HomeHistoryAction {
+                    at: local_timestamp(&row.timestamp)?,
+                    action: row.action,
+                })
+            })
+            .collect();
+        Ok(ZoneHistory {
+            serial: serial.to_string(),
+            hours,
+            points,
+            actions,
+            target_temp_f: settings.target_temp_f,
+            mode: settings.mode,
+        })
+    }
+
+    pub fn pollen_enabled(&self) -> bool {
+        self.config.enabled && self.config.pollen.enabled()
+    }
+
+    pub async fn refresh_pollen(&self) {
+        match pollen::fetch_today(&self.config.pollen, unix_now()).await {
+            Ok(today) => {
+                let mut inner = self.write();
+                inner.pollen = Some(today);
+                inner.pollen_error = None;
+            }
+            Err(error) => {
+                tracing::warn!("pollen fetch failed: {error:#}");
+                self.write().pollen_error = Some(format!("{error:#}"));
+            }
         }
     }
 
@@ -659,7 +968,9 @@ impl HomeState {
         for serial in serials {
             // Decide each zone just before acting on it: a settings change
             // made while an earlier zone's write was in flight must count.
-            self.run_zone(&serial, "automation").await;
+            // A failed write is logged in the zone's status and retried
+            // at the next poll.
+            let _ = self.run_zone(&serial, "automation").await;
         }
     }
 
@@ -685,8 +996,7 @@ impl HomeState {
                 .unwrap_or_default()
         };
         if mode != ZoneMode::Off {
-            self.run_zone(serial, "app").await;
-            return Ok(());
+            return self.run_zone(serial, "app").await;
         }
         if zone.mode != "off" {
             self.send(&zone, HvacModeCommand::new(HvacControlMode::Off, None))
@@ -698,11 +1008,12 @@ impl HomeState {
         Ok(())
     }
 
-    /// One zone's decision, acted on. Callers hold `command_lock`.
-    async fn run_zone(&self, serial: &str, source: &str) {
+    /// One zone's decision, acted on. Callers hold `command_lock`. A failed
+    /// write is logged in the zone's status and returned.
+    async fn run_zone(&self, serial: &str, source: &str) -> Result<()> {
         let now = unix_now();
         let Some((zone, settings, decision)) = self.decide_zone_now(serial, now) else {
-            return;
+            return Ok(());
         };
         match decision {
             ZoneDecision::Idle(status) => self.set_status(&zone.serial, status),
@@ -716,17 +1027,22 @@ impl HomeState {
                         &zone.serial,
                         format!("would {action} at {temp_f:.1}F (home control is off)"),
                     );
-                    return;
+                    return Ok(());
                 }
                 let reason = format!("{action} at {temp_f:.1}F");
                 match self.send(&zone, command).await {
                     Ok(()) => {
                         self.mark_commanded(&zone.serial, command.mode, now, None);
-                        self.write()
-                            .runtime
-                            .entry(zone.serial.clone())
-                            .or_default()
-                            .applied_setting = Some((settings.mode, settings.target_temp_f));
+                        // Only a room without a monitor hands its set
+                        // temperature to the unit; a monitored room's command
+                        // carries a backstop setpoint instead.
+                        if settings.sensor_mac.is_none() {
+                            self.write()
+                                .runtime
+                                .entry(zone.serial.clone())
+                                .or_default()
+                                .applied_setting = Some((settings.mode, settings.target_temp_f));
+                        }
                         self.set_status(&zone.serial, reason.clone());
                         self.log_action(
                             &zone,
@@ -740,10 +1056,12 @@ impl HomeState {
                     Err(error) => {
                         tracing::warn!("home zone {} write failed: {error:#}", zone.name);
                         self.set_status(&zone.serial, format!("{action} failed: {error}"));
+                        return Err(error);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// A mode change asked for from the Home tab. Holds automation for the
@@ -831,6 +1149,9 @@ impl HomeState {
             .get(serial)
             .cloned()
             .unwrap_or_default();
+        let pairing_changed = sensor_mac
+            .as_ref()
+            .is_some_and(|mac| *mac != settings.sensor_mac);
         if let Some(sensor_mac) = sensor_mac {
             settings.sensor_mac = sensor_mac;
         }
@@ -844,17 +1165,30 @@ impl HomeState {
         settings.validate()?;
 
         let mut next = inner.settings.clone();
+        let mut repaired = Vec::new();
+        if pairing_changed {
+            repaired.push(serial.to_string());
+        }
         if let Some(mac) = settings.sensor_mac.clone() {
             // A monitor drives one zone at most.
             for (other_serial, other) in next.zones.iter_mut() {
                 if other_serial != serial && other.sensor_mac.as_deref() == Some(mac.as_str()) {
                     other.sensor_mac = None;
+                    repaired.push(other_serial.clone());
                 }
             }
         }
         next.zones.insert(serial.to_string(), settings.clone());
         db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
         inner.settings = next;
+        // A room that gains or loses its monitor must hand its set
+        // temperature to the unit afresh: whatever the unit holds now came
+        // from the other control path.
+        for serial in repaired {
+            if let Some(runtime) = inner.runtime.get_mut(&serial) {
+                runtime.applied_setting = None;
+            }
+        }
         Ok(settings)
     }
 
@@ -1018,6 +1352,22 @@ pub fn home_sensor_macs(config: &HomeConfig) -> Vec<String> {
     macs.sort();
     macs.dedup();
     macs
+}
+
+/// Fetches today's pollen every `home.pollen.refresh_minutes`.
+pub fn start_pollen_poll(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.pollen_enabled() {
+        return None;
+    }
+    let interval_seconds = home.config.pollen.refresh_minutes.max(30) * 60;
+    Some(tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            home.refresh_pollen().await;
+        }
+    }))
 }
 
 /// Polls the home zones and runs automation after each read.
@@ -1334,6 +1684,15 @@ fn fahrenheit_to_celsius(value: f64) -> f64 {
 
 fn celsius_to_fahrenheit(value: f64) -> f64 {
     value * 9.0 / 5.0 + 32.0
+}
+
+/// A stored local `YYYY-MM-DD HH:MM:SS` as unix seconds.
+fn local_timestamp(value: &str) -> Option<f64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()?;
+    naive
+        .and_local_timezone(Local)
+        .earliest()
+        .map(|at| at.timestamp() as f64)
 }
 
 fn unix_now() -> f64 {
@@ -1695,6 +2054,96 @@ mod tests {
         .expect("legacy settings");
         off.migrate();
         assert_eq!(off.mode, ZoneMode::Off);
+    }
+
+    fn test_home(zones: Vec<HomeZone>, sensors: &[&str]) -> (HomeState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database_path = dir.path().join("test.db");
+        db::migrate_database(&database_path).expect("migrate");
+        let config = HomeConfig {
+            enabled: true,
+            sensors: sensors
+                .iter()
+                .map(|mac| crate::config::HomeSensorConfig {
+                    mac: mac.to_string(),
+                    name: None,
+                })
+                .collect(),
+            ..HomeConfig::default()
+        };
+        let home = HomeState {
+            inner: Arc::new(RwLock::new(HomeInner {
+                zones,
+                ..HomeInner::default()
+            })),
+            config: Arc::new(config),
+            mitsubishi: Arc::new(MitsubishiConfig::default()),
+            database_path,
+            command_lock: Arc::new(AsyncMutex::new(())),
+            door_lock: None,
+            door_lock_commands: Arc::new(AsyncMutex::new(())),
+            started_at: 0.0,
+        };
+        (home, dir)
+    }
+
+    #[test]
+    fn pairing_a_monitor_forgets_what_the_unit_thermostat_was_given() {
+        let mut a = zone("heat");
+        a.serial = "A".into();
+        let mut b = zone("heat");
+        b.serial = "B".into();
+        let (home, _dir) = test_home(vec![a, b], &["AABBCCDDEEFF"]);
+        let pair = || HomeZoneSettingsUpdate {
+            sensor_mac: Some("AABBCCDDEEFF".into()),
+            ..HomeZoneSettingsUpdate::default()
+        };
+        home.update_zone_settings("A", pair()).unwrap();
+        for serial in ["A", "B"] {
+            home.write()
+                .runtime
+                .entry(serial.to_string())
+                .or_default()
+                .applied_setting = Some((ZoneMode::Heat, 68));
+        }
+        // Moving the monitor to B unpairs A: both must hand over afresh.
+        home.update_zone_settings("B", pair()).unwrap();
+        let inner = home.read();
+        assert_eq!(inner.runtime["A"].applied_setting, None);
+        assert_eq!(inner.runtime["B"].applied_setting, None);
+        drop(inner);
+
+        // A set temperature change alone keeps the record; the setting itself
+        // differs, which is what triggers a new handoff.
+        home.write().runtime.get_mut("A").unwrap().applied_setting = Some((ZoneMode::Heat, 68));
+        let update = HomeZoneSettingsUpdate {
+            target_temp_f: Some(70),
+            ..HomeZoneSettingsUpdate::default()
+        };
+        home.update_zone_settings("A", update).unwrap();
+        assert_eq!(
+            home.read().runtime["A"].applied_setting,
+            Some((ZoneMode::Heat, 68))
+        );
+    }
+
+    #[test]
+    fn scenes_and_hearts_show_in_the_snapshot() {
+        let (mut home, _dir) = test_home(vec![zone("off")], &[]);
+        let mut config = (*home.config).clone();
+        config.scenes = vec![crate::config::HomeSceneConfig {
+            id: "goodnight".into(),
+            name: "Goodnight".into(),
+            lock_door: true,
+            rooms: Vec::new(),
+        }];
+        home.config = Arc::new(config);
+        assert!(home.snapshot().hearts.is_none());
+        let hearts = home.send_hearts();
+        let snapshot = home.snapshot();
+        assert_eq!(snapshot.hearts, Some(hearts));
+        assert_eq!(snapshot.scenes.len(), 1);
+        assert_eq!(snapshot.scenes[0].name, "Goodnight");
     }
 
     #[test]

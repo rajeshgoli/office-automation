@@ -1112,6 +1112,100 @@ pub fn insert_home_action(database_path: &Path, row: &HomeActionRow) -> Result<(
     Ok(())
 }
 
+/// Ten-minute averages of one home monitor since a local timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HomeHistoryPoint {
+    /// Unix seconds at the start of the ten minutes.
+    pub at: f64,
+    pub temp_c: Option<f64>,
+    pub humidity: Option<f64>,
+    pub co2_ppm: Option<f64>,
+}
+
+pub fn home_sensor_history(
+    database_path: &Path,
+    mac: &str,
+    since_local: &str,
+) -> Result<Vec<HomeHistoryPoint>> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    let mut statement = connection
+        .prepare(
+            r#"
+            SELECT substr(timestamp, 1, 15) || '0:00' AS bucket,
+                   avg(temp_c), avg(humidity), avg(co2_ppm)
+            FROM home_sensor_readings
+            WHERE mac = ? AND timestamp >= ?
+            GROUP BY bucket
+            ORDER BY bucket
+            "#,
+        )
+        .context("failed to prepare home history query")?;
+    let rows = statement
+        .query_map(params![mac, since_local], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, Option<f64>>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+            ))
+        })
+        .context("failed to query home history")?;
+    let mut points = Vec::new();
+    for row in rows {
+        let (bucket, temp_c, humidity, co2_ppm) = row.context("failed to read home history")?;
+        let Some(at) = chrono::NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+        else {
+            continue;
+        };
+        points.push(HomeHistoryPoint {
+            at: at.timestamp() as f64,
+            temp_c,
+            humidity,
+            co2_ppm,
+        });
+    }
+    Ok(points)
+}
+
+/// A zone's logged actions since a local timestamp, oldest first.
+pub fn home_actions_since(
+    database_path: &Path,
+    zone_serial: &str,
+    since_local: &str,
+) -> Result<Vec<HomeActionRow>> {
+    let connection = Connection::open(database_path)
+        .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
+    let mut statement = connection
+        .prepare(
+            r#"
+            SELECT timestamp, zone_serial, zone_name, action, setpoint_c, temp_c, source, reason
+            FROM home_actions
+            WHERE zone_serial = ? AND timestamp >= ?
+            ORDER BY id
+            "#,
+        )
+        .context("failed to prepare home actions query")?;
+    let rows = statement
+        .query_map(params![zone_serial, since_local], |row| {
+            Ok(HomeActionRow {
+                timestamp: row.get(0)?,
+                zone_serial: row.get(1)?,
+                zone_name: row.get(2)?,
+                action: row.get(3)?,
+                setpoint_c: row.get(4)?,
+                temp_c: row.get(5)?,
+                source: row.get(6)?,
+                reason: row.get(7)?,
+            })
+        })
+        .context("failed to query home actions")?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read home actions")
+}
+
 pub fn recent_home_actions(database_path: &Path, limit: usize) -> Result<Vec<HomeActionRow>> {
     let connection = Connection::open(database_path)
         .with_context(|| format!("failed to open SQLite database {}", database_path.display()))?;
