@@ -71,6 +71,7 @@ import com.rajesh.home.data.TempUnit
 fun SettingsScreen(
     onBack: () -> Unit,
     onPair: () -> Unit,
+    onOpenRoutines: () -> Unit,
     viewModel: HomeViewModel = viewModel(),
 ) {
     BackHandler(onBack = onBack)
@@ -133,6 +134,20 @@ fun SettingsScreen(
             GroupFooter(
                 "Names and one-tap settings are only on this phone. Tap a room's icon on the home screen " +
                     "to turn it on or off.",
+            )
+        }
+
+        GroupTitle("House")
+        Group {
+            val count = snapshot?.routines?.size ?: 0
+            SettingsRow(
+                title = "Routines",
+                subtitle = when (count) {
+                    0 -> "Set rooms at times of day"
+                    1 -> "1 routine, every day"
+                    else -> "$count routines, every day"
+                },
+                onClick = onOpenRoutines,
             )
         }
 
@@ -333,7 +348,7 @@ private fun SheetLabel(text: String) {
 }
 
 @Composable
-private fun GroupTitle(text: String) {
+internal fun GroupTitle(text: String) {
     Text(
         text.uppercase(),
         fontSize = 13.sp,
@@ -344,7 +359,7 @@ private fun GroupTitle(text: String) {
 }
 
 @Composable
-private fun GroupFooter(text: String) {
+internal fun GroupFooter(text: String) {
     Text(
         text,
         fontSize = 13.sp,
@@ -354,7 +369,7 @@ private fun GroupFooter(text: String) {
 }
 
 @Composable
-private fun Group(content: @Composable ColumnScope.() -> Unit) {
+internal fun Group(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -365,12 +380,12 @@ private fun Group(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun RowDivider() {
+internal fun RowDivider() {
     HorizontalDivider(color = HomeColors.Separator, modifier = Modifier.padding(start = 16.dp))
 }
 
 @Composable
-private fun SettingsRow(
+internal fun SettingsRow(
     title: String,
     subtitle: String? = null,
     titleColor: Color = HomeColors.Label,

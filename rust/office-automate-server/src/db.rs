@@ -1120,6 +1120,8 @@ pub struct HomeHistoryPoint {
     pub temp_c: Option<f64>,
     pub humidity: Option<f64>,
     pub co2_ppm: Option<f64>,
+    pub pm25: Option<f64>,
+    pub pm10: Option<f64>,
 }
 
 pub fn home_sensor_history(
@@ -1133,7 +1135,7 @@ pub fn home_sensor_history(
         .prepare(
             r#"
             SELECT substr(timestamp, 1, 15) || '0:00' AS bucket,
-                   avg(temp_c), avg(humidity), avg(co2_ppm)
+                   avg(temp_c), avg(humidity), avg(co2_ppm), avg(pm25), avg(pm10)
             FROM home_sensor_readings
             WHERE mac = ? AND timestamp >= ?
             GROUP BY bucket
@@ -1148,12 +1150,15 @@ pub fn home_sensor_history(
                 row.get::<_, Option<f64>>(1)?,
                 row.get::<_, Option<f64>>(2)?,
                 row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+                row.get::<_, Option<f64>>(5)?,
             ))
         })
         .context("failed to query home history")?;
     let mut points = Vec::new();
     for row in rows {
-        let (bucket, temp_c, humidity, co2_ppm) = row.context("failed to read home history")?;
+        let (bucket, temp_c, humidity, co2_ppm, pm25, pm10) =
+            row.context("failed to read home history")?;
         let Some(at) = chrono::NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:%S")
             .ok()
             .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
@@ -1165,6 +1170,8 @@ pub fn home_sensor_history(
             temp_c,
             humidity,
             co2_ppm,
+            pm25,
+            pm10,
         });
     }
     Ok(points)

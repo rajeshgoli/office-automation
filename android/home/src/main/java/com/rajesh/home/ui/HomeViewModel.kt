@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rajesh.home.BuildConfig
 import com.rajesh.home.background.HomeSync
+import com.rajesh.home.data.HouseRoutine
 import com.rajesh.home.data.HouseScene
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -291,6 +292,55 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 .onFailure { e -> _commandError.value = "Couldn't turn it ${if (on) "on" else "off"}: ${e.message}" }
             _plugBusy.value = null
+        }
+    }
+
+    // --- Routines (rooms set at times of day, kept on the server) ---
+
+    private val _routineBusy = MutableStateFlow(false)
+    val routineBusy: StateFlow<Boolean> = _routineBusy
+    private val _routineError = MutableStateFlow<String?>(null)
+    val routineError: StateFlow<String?> = _routineError
+
+    fun clearRoutineError() {
+        _routineError.value = null
+    }
+
+    /** Adds [routine], or replaces the one with its id. */
+    fun saveRoutine(routine: HouseRoutine, onDone: () -> Unit = {}) {
+        changeRoutines(onDone) { current ->
+            if (routine.id.isNotEmpty() && current.any { it.id == routine.id }) {
+                current.map { if (it.id == routine.id) routine else it }
+            } else {
+                current + routine
+            }
+        }
+    }
+
+    fun deleteRoutine(id: String, onDone: () -> Unit = {}) {
+        changeRoutines(onDone) { current -> current.filterNot { it.id == id } }
+    }
+
+    /**
+     * Applies [change] to the server's latest routines, read just before
+     * saving, so another phone's recent edits are kept.
+     */
+    private fun changeRoutines(onDone: () -> Unit, change: (List<HouseRoutine>) -> List<HouseRoutine>) {
+        if (_routineBusy.value) return
+        _routineBusy.value = true
+        _routineError.value = null
+        viewModelScope.launch {
+            runCatching {
+                val latest = house.snapshot()
+                _snapshot.value = latest
+                house.saveRoutines(change(latest.routines))
+            }
+                .onSuccess { saved ->
+                    _snapshot.update { it?.copy(routines = saved) }
+                    onDone()
+                }
+                .onFailure { e -> _routineError.value = "Couldn't save the routine: ${e.message}" }
+            _routineBusy.value = false
         }
     }
 

@@ -15,7 +15,9 @@
 //! A room whose monitor is offline is handed to the unit's own thermostat, as
 //! a room without a monitor is, and taken back when the monitor returns.
 //!
-//! `home.schedules` sets rooms at times of day, the way a scene does.
+//! Routines set rooms at times of day, the way a scene does. They are saved
+//! with the home settings and edited from the house app; `home.schedules` in
+//! config seeds them once.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -31,7 +33,7 @@ use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 
 use crate::{
-    config::{AppConfig, HomeConfig, HomeSceneRoomConfig, HomeScheduleConfig, MitsubishiConfig},
+    config::{AppConfig, HomeConfig, HomeSceneRoomConfig, MitsubishiConfig},
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
     hubspace::{HubspaceClient, Plug},
@@ -55,6 +57,7 @@ const COMMAND_SETTLE_SECONDS: f64 = 5.0 * 60.0;
 const SETPOINT_TOLERANCE_C: f64 = 0.25;
 /// What a room paused by a Kumo-side change reports as its status.
 const PAUSED_BY_KUMO: &str = "set in the Kumo app or on the remote";
+const MAX_ROUTINES: usize = 50;
 const RECENT_ACTION_LIMIT: usize = 30;
 const MIN_TARGET_TEMP_F: i64 = 55;
 const MAX_TARGET_TEMP_F: i64 = 85;
@@ -288,6 +291,35 @@ pub struct HomeSettings {
     /// the remote. OA leaves them alone until they are changed in the house
     /// app or by a schedule.
     pub paused_by_kumo: BTreeSet<String>,
+    /// Rooms set at times of day. `None` until first saved or seeded from
+    /// `home.schedules`.
+    pub routines: Option<Vec<HomeRoutine>>,
+}
+
+/// At `at` (local `HH:MM`, every day) the rooms are set as listed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeRoutine {
+    /// Assigned by the server when empty.
+    #[serde(default)]
+    pub id: String,
+    pub at: String,
+    #[serde(default = "routine_enabled_default")]
+    pub enabled: bool,
+    pub rooms: Vec<HomeRoutineRoom>,
+}
+
+fn routine_enabled_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeRoutineRoom {
+    /// Kumo device serial.
+    pub serial: String,
+    pub mode: ZoneMode,
+    /// Absent keeps the room's set temperature.
+    #[serde(default)]
+    pub target_temp_f: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -546,6 +578,8 @@ pub struct HomeSnapshot {
     /// first fetch.
     pub pollen: Option<PollenToday>,
     pub hearts: Option<Hearts>,
+    /// Rooms set at times of day, in time order.
+    pub routines: Vec<HomeRoutine>,
     /// Smart plugs; empty when none are configured or before the first poll.
     pub plugs: Vec<Plug>,
     pub plugs_error: Option<String>,
@@ -777,6 +811,7 @@ impl HomeState {
             alerts,
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
+            routines: sorted_routines(inner.settings.routines.clone().unwrap_or_default()),
             plugs: inner.plugs.clone(),
             plugs_error: inner.plugs_error.clone(),
         }
@@ -948,16 +983,10 @@ impl HomeState {
                 errors.push(format!("no room called {}", room.name));
                 continue;
             };
-            let update = HomeZoneSettingsUpdate {
-                sensor_mac: None,
-                mode: Some(room.mode.clone()),
-                target_temp_f: room.target_temp_f,
-            };
-            let result = match self.update_zone_settings(&zone.serial, update) {
-                Ok(_) => self.apply_zone_now_from(&zone.serial, source).await,
-                Err(error) => Err(error),
-            };
-            match result {
+            match self
+                .set_room(&zone.serial, &room.mode, room.target_temp_f, source)
+                .await
+            {
                 Ok(()) => set.push(zone.name.clone()),
                 Err(error) => errors.push(format!("{}: {error:#}", zone.name)),
             }
@@ -965,13 +994,137 @@ impl HomeState {
         (set, errors)
     }
 
-    /// One `home.schedules` entry, run at its time of day.
-    pub async fn run_schedule(&self, schedule: &HomeScheduleConfig) {
-        let (set, errors) = self.set_rooms(&schedule.rooms, "schedule").await;
+    async fn set_room(
+        &self,
+        serial: &str,
+        mode: &str,
+        target_temp_f: Option<i64>,
+        source: &str,
+    ) -> Result<()> {
+        let update = HomeZoneSettingsUpdate {
+            sensor_mac: None,
+            mode: Some(mode.to_string()),
+            target_temp_f,
+        };
+        self.update_zone_settings(serial, update)?;
+        self.apply_zone_now_from(serial, source).await
+    }
+
+    /// One routine, run at its time of day.
+    pub async fn run_routine(&self, routine: &HomeRoutine) {
+        let mut set = Vec::new();
+        let mut errors = Vec::new();
+        for room in &routine.rooms {
+            let name = self
+                .zone(&room.serial)
+                .map_or_else(|| room.serial.clone(), |zone| zone.name);
+            let mode = serde_json::to_value(room.mode)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| "off".to_string());
+            match self
+                .set_room(&room.serial, &mode, room.target_temp_f, "schedule")
+                .await
+            {
+                Ok(()) => set.push(name),
+                Err(error) => errors.push(format!("{name}: {error:#}")),
+            }
+        }
         tracing::info!(
-            "home schedule {}: rooms {set:?}, errors {errors:?}",
-            schedule.at
+            "home routine {}: rooms {set:?}, errors {errors:?}",
+            routine.at
         );
+    }
+
+    /// The saved routines that are switched on.
+    fn active_routines(&self) -> Vec<HomeRoutine> {
+        self.read()
+            .settings
+            .routines
+            .iter()
+            .flatten()
+            .filter(|routine| routine.enabled)
+            .cloned()
+            .collect()
+    }
+
+    /// Replaces the routines with `routines`, after checking them against
+    /// the rooms Kumo reports. New routines get an id. Returns them in time
+    /// order.
+    pub fn save_routines(&self, routines: Vec<HomeRoutine>) -> Result<Vec<HomeRoutine>> {
+        let mut inner = self.write();
+        let serials: HashSet<String> = inner.zones.iter().map(|zone| zone.serial.clone()).collect();
+        let routines = checked_routines(routines, &serials, unix_now())?;
+        let mut next = inner.settings.clone();
+        next.routines = Some(routines.clone());
+        db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
+        inner.settings = next;
+        Ok(sorted_routines(routines))
+    }
+
+    /// Turns `home.schedules` into saved routines the first time the rooms
+    /// are known. After that the saved routines are the only ones.
+    fn seed_routines(&self, inner: &mut HomeInner) {
+        if inner.settings.routines.is_some() || self.config.schedules.is_empty() {
+            return;
+        }
+        let mut routines = Vec::new();
+        for (index, schedule) in self.config.schedules.iter().enumerate() {
+            let mut rooms = Vec::new();
+            for room in &schedule.rooms {
+                let zone = inner
+                    .zones
+                    .iter()
+                    .find(|zone| zone.name.trim().eq_ignore_ascii_case(room.name.trim()));
+                match (zone, ZoneMode::parse(&room.mode)) {
+                    (Some(zone), Some(mode)) => rooms.push(HomeRoutineRoom {
+                        serial: zone.serial.clone(),
+                        mode,
+                        target_temp_f: room.target_temp_f,
+                    }),
+                    _ => tracing::warn!(
+                        "home.schedules at {}: skipped room {:?} ({:?})",
+                        schedule.at,
+                        room.name,
+                        room.mode
+                    ),
+                }
+            }
+            routines.push(HomeRoutine {
+                id: format!("r{}", index + 1),
+                at: schedule.at.clone(),
+                enabled: true,
+                rooms,
+            });
+        }
+        let serials: HashSet<String> = inner.zones.iter().map(|zone| zone.serial.clone()).collect();
+        // One unusable schedule must not stop the others.
+        let routines: Vec<HomeRoutine> = routines
+            .into_iter()
+            .filter(
+                |routine| match checked_routines(vec![routine.clone()], &serials, 0.0) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        tracing::warn!("home.schedules: skipped one: {error:#}");
+                        false
+                    }
+                },
+            )
+            .collect();
+        match checked_routines(routines, &serials, unix_now()) {
+            Ok(routines) => {
+                let mut next = inner.settings.clone();
+                next.routines = Some(routines);
+                match db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next) {
+                    Ok(()) => {
+                        tracing::info!("home: saved home.schedules as routines");
+                        inner.settings = next;
+                    }
+                    Err(error) => tracing::warn!("failed to save seeded routines: {error:#}"),
+                }
+            }
+            Err(error) => tracing::warn!("home.schedules not usable as routines: {error:#}"),
+        }
     }
 
     /// A room's last `hours`, from its paired monitor and the commands sent.
@@ -1269,6 +1422,7 @@ impl HomeState {
             inner.zones = zones;
             inner.zones_updated_at = Some(now);
             inner.kumo_error = None;
+            self.seed_routines(&mut inner);
         }
         for zone in external_changes {
             tracing::info!(
@@ -1935,13 +2089,8 @@ pub fn start_home_poll(home: HomeState) -> Option<JoinHandle<()>> {
 /// Runs `home.schedules` at their times of day. A time missed while the
 /// server was down is not caught up.
 pub fn start_home_schedules(home: HomeState) -> Option<JoinHandle<()>> {
-    if !home.enabled() || home.config.schedules.is_empty() {
+    if !home.enabled() {
         return None;
-    }
-    for schedule in &home.config.schedules {
-        if parse_clock(&schedule.at).is_none() {
-            tracing::warn!("home schedule at {:?} is not HH:MM; skipped", schedule.at);
-        }
     }
     Some(tokio::spawn(async move {
         let start = Local::now();
@@ -1954,8 +2103,10 @@ pub fn start_home_schedules(home: HomeState) -> Option<JoinHandle<()>> {
             if !clock_advanced(last, now, day != last_day) {
                 continue;
             }
-            for index in due_schedules(&home.config.schedules, last, now) {
-                home.run_schedule(&home.config.schedules[index]).await;
+            let routines = home.active_routines();
+            let times: Vec<&str> = routines.iter().map(|routine| routine.at.as_str()).collect();
+            for index in due_schedules(&times, last, now) {
+                home.run_routine(&routines[index]).await;
             }
             (last, last_day) = (now, day);
         }
@@ -1969,24 +2120,80 @@ fn clock_advanced(last: u32, now: u32, new_day: bool) -> bool {
     now > last || (now < last && new_day)
 }
 
-/// The schedules whose time is after `last` and at or before `now`, both
-/// minutes past midnight; across midnight when `now` is less than `last`
-/// (the caller passes that only on a new day).
-fn due_schedules(schedules: &[HomeScheduleConfig], last: u32, now: u32) -> Vec<usize> {
-    schedules
+/// Indexes of the times (`HH:MM`) after `last` and at or before `now`, both
+/// minutes past midnight, earliest first; across midnight when `now` is less
+/// than `last` (the caller passes that only on a new day).
+fn due_schedules(times: &[&str], last: u32, now: u32) -> Vec<usize> {
+    let mut due: Vec<(u32, usize)> = times
         .iter()
         .enumerate()
-        .filter(|(_, schedule)| {
-            parse_clock(&schedule.at).is_some_and(|at| {
-                if last <= now {
-                    at > last && at <= now
-                } else {
-                    at > last || at <= now
-                }
-            })
+        .filter_map(|(index, time)| {
+            let at = parse_clock(time)?;
+            let due = if last <= now {
+                at > last && at <= now
+            } else {
+                at > last || at <= now
+            };
+            // Minutes since `last`, so a run across midnight stays in order.
+            due.then_some(((at + 1440 - last) % 1440, index))
         })
-        .map(|(index, _)| index)
-        .collect()
+        .collect();
+    due.sort();
+    due.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Routines in time order.
+fn sorted_routines(mut routines: Vec<HomeRoutine>) -> Vec<HomeRoutine> {
+    routines.sort_by_key(|routine| parse_clock(&routine.at).unwrap_or(u32::MAX));
+    routines
+}
+
+/// Checks routines from the app and gives new ones an id: a valid time, at
+/// least one known room, each room once, set temperatures in range.
+fn checked_routines(
+    routines: Vec<HomeRoutine>,
+    serials: &HashSet<String>,
+    now: f64,
+) -> Result<Vec<HomeRoutine>> {
+    if routines.len() > MAX_ROUTINES {
+        bail!("at most {MAX_ROUTINES} routines");
+    }
+    let mut ids = HashSet::new();
+    let mut checked = Vec::new();
+    for (index, mut routine) in routines.into_iter().enumerate() {
+        let Some(at) = parse_clock(&routine.at) else {
+            bail!("routine time {:?} is not HH:MM", routine.at);
+        };
+        routine.at = format!("{:02}:{:02}", at / 60, at % 60);
+        if routine.rooms.is_empty() {
+            bail!("the {} routine sets no rooms", routine.at);
+        }
+        let mut seen = HashSet::new();
+        for room in &routine.rooms {
+            if !serials.contains(&room.serial) {
+                bail!("the {} routine names an unknown room", routine.at);
+            }
+            if !seen.insert(room.serial.clone()) {
+                bail!("the {} routine sets a room twice", routine.at);
+            }
+            if let Some(target) = room.target_temp_f
+                && !(MIN_TARGET_TEMP_F..=MAX_TARGET_TEMP_F).contains(&target)
+            {
+                bail!(
+                    "set temperature must be between {MIN_TARGET_TEMP_F} and {MAX_TARGET_TEMP_F} F"
+                );
+            }
+        }
+        let plain = !routine.id.is_empty()
+            && routine.id.len() <= 32
+            && routine.id.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plain || ids.contains(&routine.id) {
+            routine.id = format!("r{}x{index}", (now * 1000.0) as u64);
+        }
+        ids.insert(routine.id.clone());
+        checked.push(routine);
+    }
+    Ok(checked)
 }
 
 /// The set temperature the unit reports for the mode it is in; none when it
@@ -2906,11 +3113,7 @@ mod tests {
 
     #[test]
     fn schedules_fire_once_as_their_minute_passes() {
-        let at = |at: &str| HomeScheduleConfig {
-            at: at.into(),
-            rooms: Vec::new(),
-        };
-        let schedules = [at("06:00"), at("22:30"), at("00:00"), at("bad")];
+        let schedules = ["06:00", "22:30", "00:00", "bad"];
         assert_eq!(due_schedules(&schedules, 359, 360), vec![0]);
         assert!(due_schedules(&schedules, 360, 361).is_empty());
         // A late tick still catches it.
@@ -2918,11 +3121,121 @@ mod tests {
         // Across midnight.
         assert_eq!(due_schedules(&schedules, 1439, 0), vec![2]);
         assert_eq!(due_schedules(&schedules, 1438, 1), vec![2]);
+        // Several due at once run earliest first, across midnight too.
+        assert_eq!(due_schedules(&["00:00", "23:59"], 1438, 1), vec![1, 0]);
+        assert_eq!(due_schedules(&["22:30", "06:00"], 0, 1439), vec![1, 0]);
         // Midnight moves the clock on; the autumn clock change does not.
         assert!(clock_advanced(1439, 0, true));
         assert!(!clock_advanced(119, 60, false));
         assert!(!clock_advanced(360, 360, false));
         assert!(clock_advanced(119, 180, false));
+    }
+
+    fn routine(id: &str, at: &str, rooms: &[(&str, ZoneMode, Option<i64>)]) -> HomeRoutine {
+        HomeRoutine {
+            id: id.into(),
+            at: at.into(),
+            enabled: true,
+            rooms: rooms
+                .iter()
+                .map(|(serial, mode, target_temp_f)| HomeRoutineRoom {
+                    serial: (*serial).into(),
+                    mode: *mode,
+                    target_temp_f: *target_temp_f,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn routines_from_the_app_are_checked() {
+        let serials: HashSet<String> = ["A".to_string(), "B".to_string()].into();
+        let checked = checked_routines(
+            vec![
+                routine("", "6:00", &[("A", ZoneMode::Auto, Some(70))]),
+                routine(
+                    "keep",
+                    "22:30",
+                    &[("A", ZoneMode::Off, None), ("B", ZoneMode::Off, None)],
+                ),
+                routine("keep", "23:30", &[("B", ZoneMode::Off, None)]),
+            ],
+            &serials,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(checked[0].at, "06:00");
+        assert!(!checked[0].id.is_empty());
+        assert_eq!(checked[1].id, "keep");
+        // A repeated id gets a new one.
+        assert_ne!(checked[2].id, "keep");
+
+        let bad = |r: HomeRoutine| checked_routines(vec![r], &serials, NOW).is_err();
+        assert!(bad(routine("", "25:00", &[("A", ZoneMode::Off, None)])));
+        assert!(bad(routine("", "06:00", &[])));
+        assert!(bad(routine("", "06:00", &[("Z", ZoneMode::Off, None)])));
+        assert!(bad(routine(
+            "",
+            "06:00",
+            &[("A", ZoneMode::Off, None), ("A", ZoneMode::Auto, None)]
+        )));
+        assert!(bad(routine(
+            "",
+            "06:00",
+            &[("A", ZoneMode::Auto, Some(99))]
+        )));
+    }
+
+    #[test]
+    fn config_schedules_seed_the_saved_routines_once() {
+        let mut den = zone("off");
+        den.serial = "A".into();
+        den.name = "Den".into();
+        let (mut home, _dir) = test_home(vec![den], &[]);
+        let mut config = (*home.config).clone();
+        config.schedules = vec![crate::config::HomeScheduleConfig {
+            at: "06:00".into(),
+            rooms: vec![
+                HomeSceneRoomConfig {
+                    name: "den".into(),
+                    mode: "auto".into(),
+                    target_temp_f: Some(70),
+                },
+                HomeSceneRoomConfig {
+                    name: "Attic".into(),
+                    mode: "off".into(),
+                    target_temp_f: None,
+                },
+            ],
+        }];
+        // Unusable schedules are skipped one by one, not all together.
+        let attic_only = crate::config::HomeScheduleConfig {
+            at: "07:00".into(),
+            rooms: vec![HomeSceneRoomConfig {
+                name: "Attic".into(),
+                mode: "off".into(),
+                target_temp_f: None,
+            }],
+        };
+        let bad_time = crate::config::HomeScheduleConfig {
+            at: "7am".into(),
+            ..config.schedules[0].clone()
+        };
+        config.schedules.extend([attic_only, bad_time]);
+        home.config = Arc::new(config);
+        home.seed_routines(&mut home.write());
+        let routines = home.snapshot().routines;
+        assert_eq!(routines.len(), 1);
+        assert_eq!(routines[0].rooms.len(), 1, "unknown rooms are skipped");
+        assert_eq!(routines[0].rooms[0].serial, "A");
+        // Edited in the app, the config does not come back.
+        home.save_routines(Vec::new()).unwrap();
+        home.seed_routines(&mut home.write());
+        assert!(home.snapshot().routines.is_empty());
+        let saved: HomeSettings = db::get_setting(&home.database_path, HOME_SETTINGS_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.routines, Some(Vec::new()));
     }
 
     #[test]

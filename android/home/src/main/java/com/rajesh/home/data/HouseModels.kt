@@ -33,7 +33,39 @@ data class HouseSnapshot(
     val hearts: HouseHearts? = null,
     /** Smart plugs, such as a lamp; empty when none are configured. */
     val plugs: List<HousePlug> = emptyList(),
+    /** Rooms set at times of day, every day, in time order. Shared by every phone. */
+    val routines: List<HouseRoutine> = emptyList(),
 )
+
+/** At [at] (local `HH:MM`, every day) the rooms are set as listed. */
+@Serializable
+data class HouseRoutine(
+    /** Empty for a new routine; the server assigns one. */
+    val id: String = "",
+    val at: String,
+    val enabled: Boolean = true,
+    val rooms: List<HouseRoutineRoom> = emptyList(),
+) {
+    /** Minutes past midnight, or null if [at] isn't `HH:MM`. */
+    val minuteOfDay: Int?
+        get() {
+            val parts = at.split(":")
+            val hour = parts.getOrNull(0)?.toIntOrNull() ?: return null
+            val minute = parts.getOrNull(1)?.toIntOrNull() ?: return null
+            return if (hour in 0..23 && minute in 0..59) hour * 60 + minute else null
+        }
+}
+
+@Serializable
+data class HouseRoutineRoom(
+    val serial: String,
+    /** off, or auto for on. */
+    val mode: String,
+    /** Absent keeps the room's set temperature. */
+    @SerialName("target_temp_f") val targetTempF: Int? = null,
+) {
+    val on: Boolean get() = mode != "off"
+}
 
 @Serializable
 data class HousePlug(
@@ -122,6 +154,8 @@ data class HistoryPoint(
     @SerialName("temp_c") val tempC: Double? = null,
     val humidity: Double? = null,
     @SerialName("co2_ppm") val co2Ppm: Double? = null,
+    val pm25: Double? = null,
+    val pm10: Double? = null,
 )
 
 @Serializable

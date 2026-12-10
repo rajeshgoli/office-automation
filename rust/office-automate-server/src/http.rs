@@ -449,6 +449,7 @@ fn router_from_state(state: AppState) -> Router {
         .route("/house/scenes/{id}", post(house_scene))
         .route("/house/hearts", post(house_hearts))
         .route("/house/plugs/{id}", post(house_plug))
+        .route("/house/routines", post(house_routines))
         .route("/house/zones/{serial}/history", get(house_zone_history))
         .route("/history", get(history))
         .route("/history/sessions", get(history_sessions))
@@ -2337,6 +2338,27 @@ async fn house_hearts(State(state): State<AppState>) -> Response {
     }
     let hearts = state.home.send_hearts();
     Json(json!({"ok": true, "hearts": hearts})).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseRoutinesPayload {
+    routines: Vec<crate::home::HomeRoutine>,
+}
+
+/// Replaces the house routines (rooms set at times of day).
+async fn house_routines(
+    State(state): State<AppState>,
+    Json(payload): Json<HouseRoutinesPayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || home.save_routines(payload.routines)).await {
+        Ok(Ok(routines)) => Json(json!({"ok": true, "routines": routines})).into_response(),
+        Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
 }
 
 #[derive(Debug, Deserialize)]

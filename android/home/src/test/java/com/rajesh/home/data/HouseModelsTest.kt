@@ -91,6 +91,28 @@ class HouseModelsTest {
     }
 
     @Test
+    fun routinesAndDustHistoryParse() {
+        val snapshot = json.decodeFromString(
+            HouseSnapshot.serializer(),
+            """{"routines": [{"id": "r1", "at": "06:00", "enabled": true,
+                "rooms": [{"serial": "Z1", "mode": "auto", "target_temp_f": 70},
+                          {"serial": "Z2", "mode": "off", "target_temp_f": null}]}]}""",
+        )
+        val routine = snapshot.routines.single()
+        assertEquals(360, routine.minuteOfDay)
+        assertTrue(routine.rooms[0].on)
+        assertEquals(70, routine.rooms[0].targetTempF)
+        assertEquals(false, routine.rooms[1].on)
+        assertNull(HouseRoutine(at = "25:00").minuteOfDay)
+
+        val history = json.decodeFromString(
+            ZoneHistory.serializer(),
+            """{"serial": "Z1", "points": [{"at": 1.0, "pm25": 4.5, "pm10": 6.0}]}""",
+        )
+        assertEquals(4.5, history.points.single().pm25!!, 0.0)
+    }
+
+    @Test
     fun unknownModeReadsAsOff() {
         assertEquals(RoomMode.Off, RoomMode.fromWire("dry"))
         assertEquals(RoomMode.Auto, RoomMode.fromWire("auto"))

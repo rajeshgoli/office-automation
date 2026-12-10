@@ -547,6 +547,13 @@ fun RoomSheet(
                 Notice("The indoor unit isn't responding.", HomeColors.Alert)
             }
 
+            // Tapping a reading charts it; tapping it again goes back to temperature.
+            var metric by remember(zone.serial) { mutableStateOf(HistoryMetric.Temperature) }
+            fun pick(next: HistoryMetric) {
+                metric = if (metric == next) HistoryMetric.Temperature else next
+            }
+            fun charted(next: HistoryMetric) =
+                history != null && historyValues(history, next, unit).size >= 2
             zone.reading?.let { reading ->
                 Spacer(Modifier.height(24.dp))
                 Row(
@@ -558,7 +565,14 @@ fun RoomSheet(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     freshness(reading.co2Ppm)?.let { level ->
-                        AirStat(Icons.Rounded.Air, level.label, "${reading.co2Ppm} ppm CO₂", level.color)
+                        AirStat(
+                            Icons.Rounded.Air,
+                            level.label,
+                            "${reading.co2Ppm} ppm CO₂",
+                            level.color,
+                            selected = metric == HistoryMetric.Co2,
+                            onClick = if (charted(HistoryMetric.Co2)) ({ pick(HistoryMetric.Co2) }) else null,
+                        )
                     }
                     particles(reading.pm25, reading.pm10)?.let { level ->
                         AirStat(
@@ -566,6 +580,8 @@ fun RoomSheet(
                             level.label,
                             "PM2.5 ${reading.pm25 ?: "–"} · PM10 ${reading.pm10 ?: "–"}",
                             level.color,
+                            selected = metric == HistoryMetric.Dust,
+                            onClick = if (charted(HistoryMetric.Dust)) ({ pick(HistoryMetric.Dust) }) else null,
                         )
                     }
                     reading.humidity?.let {
@@ -574,12 +590,14 @@ fun RoomSheet(
                             "${it.toInt()}%",
                             humidityNote(it) ?: "Humidity",
                             HomeColors.Cool,
+                            selected = metric == HistoryMetric.Humidity,
+                            onClick = if (charted(HistoryMetric.Humidity)) ({ pick(HistoryMetric.Humidity) }) else null,
                         )
                     }
                 }
             }
 
-            if (history != null && history.points.size >= 2) {
+            if (history != null && charted(metric)) {
                 Spacer(Modifier.height(20.dp))
                 Box(
                     Modifier
@@ -588,7 +606,7 @@ fun RoomSheet(
                         .background(HomeColors.TileRaised)
                         .padding(14.dp),
                 ) {
-                    HistoryChart(history, unit)
+                    HistoryChart(history, unit, metric)
                 }
             }
         }
@@ -596,8 +614,22 @@ fun RoomSheet(
 }
 
 @Composable
-private fun AirStat(icon: ImageVector, value: String, caption: String, tint: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun AirStat(
+    icon: ImageVector,
+    value: String,
+    caption: String,
+    tint: Color,
+    selected: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) HomeColors.Tile else Color.Transparent)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
         Spacer(Modifier.height(4.dp))
         Text(value, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = HomeColors.Label)
