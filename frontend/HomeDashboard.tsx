@@ -13,7 +13,11 @@ import {
 } from './api';
 
 const POLL_MS = 15_000;
-const MODES = ['off', 'auto', 'heat', 'cool'] as const;
+// A room is off or on; the house picks heat or cool for every room together.
+const MODES = [
+  { label: 'off', mode: 'off' },
+  { label: 'on', mode: 'auto' },
+] as const;
 
 const toF = (c: number | null | undefined) => (c == null ? null : c * 9 / 5 + 32);
 const fmtF = (c: number | null | undefined, digits = 1) => {
@@ -52,6 +56,7 @@ interface ZoneCardProps {
   busy: boolean;
   controlEnabled: boolean;
   bandHalfWidthF: number;
+  direction: 'heat' | 'cool' | null | undefined;
   minTargetF: number;
   maxTargetF: number;
   onSettings: (zone: HouseZone, update: Partial<HouseZoneSettings> & { sensor_mac?: string }) => void;
@@ -59,7 +64,7 @@ interface ZoneCardProps {
 }
 
 const ZoneCard: React.FC<ZoneCardProps> = ({
-  zone, sensors, busy, controlEnabled, bandHalfWidthF, minTargetF, maxTargetF, onSettings, onResume,
+  zone, sensors, busy, controlEnabled, bandHalfWidthF, direction, minTargetF, maxTargetF, onSettings, onResume,
 }) => {
   const settings = zone.settings;
   const reading = zone.sensor?.reading ?? null;
@@ -103,18 +108,21 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
         )}
       </div>
 
-      <div className="grid grid-cols-4 gap-1.5">
-        {MODES.map((mode) => (
-          <button
-            key={mode}
-            onClick={() => onSettings(zone, { mode })}
-            disabled={busy || !zone.connected}
-            className={`py-2 text-[11px] font-black uppercase rounded-lg transition-all disabled:opacity-40
-              ${settings.mode === mode ? 'bg-zinc-200 text-black' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'}`}
-          >
-            {mode}
-          </button>
-        ))}
+      <div className="grid grid-cols-2 gap-1.5">
+        {MODES.map(({ label, mode }) => {
+          const selected = mode === 'off' ? settings.mode === 'off' : settings.mode !== 'off';
+          return (
+            <button
+              key={label}
+              onClick={() => onSettings(zone, { mode })}
+              disabled={busy || !zone.connected || selected}
+              className={`py-2 text-[11px] font-black uppercase rounded-lg transition-all disabled:opacity-40
+                ${selected ? 'bg-zinc-200 text-black disabled:opacity-100' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'}`}
+            >
+              {label}
+            </button>
+          );
+        })}
       </div>
 
       {running && (
@@ -123,12 +131,10 @@ const ZoneCard: React.FC<ZoneCardProps> = ({
             <div className="text-[11px] font-bold uppercase tracking-wide text-zinc-500">Set to</div>
             <div className="text-[11px] text-zinc-600">
               {!settings.sensor_mac
-                ? "held by the unit's own thermostat"
-                : settings.mode === 'auto'
-                  ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · cools above ${(target + bandHalfWidthF).toFixed(1)}°`
-                  : settings.mode === 'heat'
-                    ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · rests above ${(target + bandHalfWidthF).toFixed(1)}°`
-                    : `cools above ${(target + bandHalfWidthF).toFixed(1)}° · rests below ${(target - bandHalfWidthF).toFixed(1)}°`}
+                ? `house ${direction === 'cool' ? 'cooling' : 'heating'} · held by the unit's own thermostat`
+                : direction === 'cool'
+                  ? `house cooling · cools above ${(target + bandHalfWidthF).toFixed(1)}° · rests below ${(target - bandHalfWidthF).toFixed(1)}°`
+                  : `house heating · heats below ${(target - bandHalfWidthF).toFixed(1)}° · rests above ${(target + bandHalfWidthF).toFixed(1)}°`}
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -391,6 +397,7 @@ const HomeDashboard: React.FC = () => {
             busy={busyZone === zone.serial}
             controlEnabled={snapshot.active_control_enabled}
             bandHalfWidthF={snapshot.band_half_width_f}
+            direction={snapshot.direction}
             minTargetF={snapshot.min_target_temp_f}
             maxTargetF={snapshot.max_target_temp_f}
             onSettings={(target, update) => run(target, () => updateHouseZoneSettings(target.serial, update))}

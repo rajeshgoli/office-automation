@@ -499,6 +499,8 @@ export interface HouseSnapshot {
   recent_actions: HouseAction[];
   default_zone_settings: HouseZoneSettings;
   band_half_width_f: number;
+  /** One outdoor unit: every on room heats, or every on room cools. */
+  direction?: 'heat' | 'cool' | null;
   min_target_temp_f: number;
   max_target_temp_f: number;
   /** Absent when no front door lock is configured. */
