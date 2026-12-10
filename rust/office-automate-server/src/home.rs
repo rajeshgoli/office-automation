@@ -294,6 +294,11 @@ pub struct HomeSettings {
     /// Rooms set at times of day. `None` until first saved or seeded from
     /// `home.schedules`.
     pub routines: Option<Vec<HomeRoutine>>,
+    /// Every routine is paused, e.g. for a vacation.
+    pub routines_paused: bool,
+    /// A local date (`YYYY-MM-DD`): the pause ends at the start of that day.
+    /// Without one it lasts until switched off.
+    pub routines_paused_until: Option<String>,
 }
 
 /// At `at` (local `HH:MM`, every day) the rooms are set as listed.
@@ -580,6 +585,10 @@ pub struct HomeSnapshot {
     pub hearts: Option<Hearts>,
     /// Rooms set at times of day, in time order.
     pub routines: Vec<HomeRoutine>,
+    /// Every routine is paused; until `routines_paused_until` (a local date,
+    /// the pause ending at the start of it) when set.
+    pub routines_paused: bool,
+    pub routines_paused_until: Option<String>,
     /// Smart plugs; empty when none are configured or before the first poll.
     pub plugs: Vec<Plug>,
     pub plugs_error: Option<String>,
@@ -812,6 +821,8 @@ impl HomeState {
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
             routines: sorted_routines(inner.settings.routines.clone().unwrap_or_default()),
+            routines_paused: inner.settings.routines_paused,
+            routines_paused_until: inner.settings.routines_paused_until.clone(),
             plugs: inner.plugs.clone(),
             plugs_error: inner.plugs_error.clone(),
         }
@@ -1036,8 +1047,26 @@ impl HomeState {
         );
     }
 
-    /// The saved routines that are switched on.
-    fn active_routines(&self) -> Vec<HomeRoutine> {
+    /// The saved routines that are switched on, none while they are paused.
+    /// A pause whose end date has come is ended here.
+    fn active_routines(&self, today: chrono::NaiveDate) -> Vec<HomeRoutine> {
+        let paused = {
+            let inner = self.read();
+            pause_in_effect(
+                inner.settings.routines_paused,
+                inner.settings.routines_paused_until.as_deref(),
+                today,
+            )
+        };
+        if paused {
+            return Vec::new();
+        }
+        if self.read().settings.routines_paused {
+            tracing::info!("home: routines resume after their pause");
+            if let Err(error) = self.pause_routines(false, None) {
+                tracing::warn!("failed to end the routines pause: {error:#}");
+            }
+        }
         self.read()
             .settings
             .routines
@@ -1060,6 +1089,33 @@ impl HomeState {
         db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
         inner.settings = next;
         Ok(sorted_routines(routines))
+    }
+
+    /// Pauses every routine, until the start of `until` (a local date after
+    /// today) when given, or resumes them.
+    pub fn pause_routines(&self, paused: bool, until: Option<String>) -> Result<()> {
+        let until = match until
+            .as_deref()
+            .map(str::trim)
+            .filter(|date| !date.is_empty())
+        {
+            Some(date) if paused => {
+                let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                    .map_err(|_| anyhow!("the pause's end date {date:?} is not YYYY-MM-DD"))?;
+                if date <= Local::now().date_naive() {
+                    bail!("the pause must end after today");
+                }
+                Some(date.format("%Y-%m-%d").to_string())
+            }
+            _ => None,
+        };
+        let mut inner = self.write();
+        let mut next = inner.settings.clone();
+        next.routines_paused = paused;
+        next.routines_paused_until = until;
+        db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
+        inner.settings = next;
+        Ok(())
     }
 
     /// Turns `home.schedules` into saved routines the first time the rooms
@@ -2103,7 +2159,7 @@ pub fn start_home_schedules(home: HomeState) -> Option<JoinHandle<()>> {
             if !clock_advanced(last, now, day != last_day) {
                 continue;
             }
-            let routines = home.active_routines();
+            let routines = home.active_routines(day);
             let times: Vec<&str> = routines.iter().map(|routine| routine.at.as_str()).collect();
             for index in due_schedules(&times, last, now) {
                 home.run_routine(&routines[index]).await;
@@ -2140,6 +2196,15 @@ fn due_schedules(times: &[&str], last: u32, now: u32) -> Vec<usize> {
         .collect();
     due.sort();
     due.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Whether a routines pause holds on `today`: it ends at the start of its end
+/// date, if it has one.
+fn pause_in_effect(paused: bool, until: Option<&str>, today: chrono::NaiveDate) -> bool {
+    paused
+        && until
+            .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+            .is_none_or(|until| today < until)
 }
 
 /// Routines in time order.
@@ -3184,6 +3249,39 @@ mod tests {
             "06:00",
             &[("A", ZoneMode::Auto, Some(99))]
         )));
+    }
+
+    #[test]
+    fn a_routines_pause_holds_until_its_end_date() {
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert!(!pause_in_effect(false, None, day(10)));
+        assert!(pause_in_effect(true, None, day(10)));
+        assert!(pause_in_effect(true, Some("2026-12-20"), day(19)));
+        assert!(!pause_in_effect(true, Some("2026-12-20"), day(20)));
+
+        let mut den = zone("off");
+        den.serial = "A".into();
+        let (home, _dir) = test_home(vec![den], &[]);
+        home.save_routines(vec![routine("", "06:00", &[("A", ZoneMode::Off, None)])])
+            .unwrap();
+        let today = Local::now().date_naive();
+        assert_eq!(home.active_routines(today).len(), 1);
+        assert!(home.pause_routines(true, Some(today.to_string())).is_err());
+        let tomorrow = today.succ_opt().unwrap();
+        home.pause_routines(true, Some(tomorrow.to_string()))
+            .unwrap();
+        assert!(home.active_routines(today).is_empty());
+        // On the end date the routines run again and the pause is cleared.
+        assert_eq!(home.active_routines(tomorrow).len(), 1);
+        let snapshot = home.snapshot();
+        assert!(!snapshot.routines_paused);
+        assert_eq!(snapshot.routines_paused_until, None);
+        // Resuming by hand drops any end date.
+        home.pause_routines(true, None).unwrap();
+        assert!(home.active_routines(tomorrow).is_empty());
+        home.pause_routines(false, Some(tomorrow.to_string()))
+            .unwrap();
+        assert_eq!(home.snapshot().routines_paused_until, None);
     }
 
     #[test]

@@ -96,6 +96,17 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         return json.decodeFromString(SavedRoutines.serializer(), text).routines
     }
 
+    /** Pauses every routine, until the start of [until] (`YYYY-MM-DD`) if given, or resumes them. */
+    suspend fun pauseRoutines(paused: Boolean, until: String?) {
+        post(
+            "house/routines/pause",
+            buildJsonObject {
+                put("paused", paused)
+                if (until != null) put("until", until)
+            },
+        )
+    }
+
     @kotlinx.serialization.Serializable
     private data class SavedRoutines(val routines: List<HouseRoutine> = emptyList())
 

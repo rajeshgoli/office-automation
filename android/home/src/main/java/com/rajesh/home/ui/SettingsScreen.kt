@@ -140,12 +140,17 @@ fun SettingsScreen(
         GroupTitle("House")
         Group {
             val count = snapshot?.routines?.size ?: 0
+            val pausedUntil = snapshot?.routinesPausedUntil
             SettingsRow(
                 title = "Routines",
-                subtitle = when (count) {
-                    0 -> "Set rooms at times of day"
-                    1 -> "1 routine, every day"
-                    else -> "$count routines, every day"
+                subtitle = when {
+                    snapshot?.routinesPaused == true && pausedUntil != null -> "Paused until ${dateLabel(pausedUntil)}"
+                    snapshot?.routinesPaused == true -> "Paused"
+                    else -> when (count) {
+                        0 -> "Set rooms at times of day"
+                        1 -> "1 routine, every day"
+                        else -> "$count routines, every day"
+                    }
                 },
                 onClick = onOpenRoutines,
             )

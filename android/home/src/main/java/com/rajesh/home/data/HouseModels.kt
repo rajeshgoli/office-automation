@@ -35,6 +35,10 @@ data class HouseSnapshot(
     val plugs: List<HousePlug> = emptyList(),
     /** Rooms set at times of day, every day, in time order. Shared by every phone. */
     val routines: List<HouseRoutine> = emptyList(),
+    /** Every routine is paused, e.g. for a vacation. */
+    @SerialName("routines_paused") val routinesPaused: Boolean = false,
+    /** Local `YYYY-MM-DD`: routines start again at the start of that day. */
+    @SerialName("routines_paused_until") val routinesPausedUntil: String? = null,
 )
 
 /** At [at] (local `HH:MM`, every day) the rooms are set as listed. */

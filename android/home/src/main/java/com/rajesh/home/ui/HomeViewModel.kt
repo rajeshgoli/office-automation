@@ -321,6 +321,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         changeRoutines(onDone) { current -> current.filterNot { it.id == id } }
     }
 
+    /** Pauses every routine (until the start of [until], `YYYY-MM-DD`, if given) or resumes them. */
+    fun pauseRoutines(paused: Boolean, until: String? = null) {
+        if (_routineBusy.value) return
+        _routineBusy.value = true
+        _routineError.value = null
+        viewModelScope.launch {
+            runCatching {
+                house.pauseRoutines(paused, until)
+                _snapshot.value = house.snapshot()
+            }.onFailure { e -> _routineError.value = "Couldn't ${if (paused) "pause" else "resume"} routines: ${e.message}" }
+            _routineBusy.value = false
+        }
+    }
+
     /**
      * Applies [change] to the server's latest routines, read just before
      * saving, so another phone's recent edits are kept.
