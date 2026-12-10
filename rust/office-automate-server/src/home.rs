@@ -1254,8 +1254,11 @@ impl HomeState {
             let mut newly_paused = false;
             for zone in &external_changes {
                 newly_paused |= inner.settings.paused_by_kumo.insert(zone.serial.clone());
-                inner.runtime.entry(zone.serial.clone()).or_default().status =
-                    Some(PAUSED_BY_KUMO.to_string());
+                let runtime = inner.runtime.entry(zone.serial.clone()).or_default();
+                runtime.status = Some(PAUSED_BY_KUMO.to_string());
+                // Whatever OA handed the unit's thermostat is gone: hand it
+                // over afresh once the pause ends.
+                runtime.applied_setting = None;
             }
             if newly_paused
                 && let Err(error) =
@@ -1467,6 +1470,10 @@ impl HomeState {
                 self.update_direction();
             }
             return self.run_zone(serial, source).await;
+        }
+        if zone.mode != "off" && source == "schedule" && !self.config.active_control_enabled {
+            self.set_status(serial, "would set to off (home control is off)".to_string());
+            return Ok(());
         }
         if zone.mode != "off" {
             let command = HvacModeCommand::new(HvacControlMode::Off, None);
@@ -1937,24 +1944,34 @@ pub fn start_home_schedules(home: HomeState) -> Option<JoinHandle<()>> {
         }
     }
     Some(tokio::spawn(async move {
-        let mut last = minutes_of_day(&Local::now());
+        let start = Local::now();
+        let (mut last, mut last_day) = (minutes_of_day(&start), start.date_naive());
         let mut interval = time::interval(Duration::from_secs(20));
         loop {
             interval.tick().await;
-            let now = minutes_of_day(&Local::now());
-            if now == last {
+            let clock = Local::now();
+            let (now, day) = (minutes_of_day(&clock), clock.date_naive());
+            if !clock_advanced(last, now, day != last_day) {
                 continue;
             }
             for index in due_schedules(&home.config.schedules, last, now) {
                 home.run_schedule(&home.config.schedules[index]).await;
             }
-            last = now;
+            (last, last_day) = (now, day);
         }
     }))
 }
 
+/// Whether the local clock moved on from minute `last` to `now`. The clock
+/// going back an hour in autumn is not midnight: the runner waits for it to
+/// pass the last minute seen, so nothing runs twice or out of turn.
+fn clock_advanced(last: u32, now: u32, new_day: bool) -> bool {
+    now > last || (now < last && new_day)
+}
+
 /// The schedules whose time is after `last` and at or before `now`, both
-/// minutes past midnight; across midnight when `now` is less than `last`.
+/// minutes past midnight; across midnight when `now` is less than `last`
+/// (the caller passes that only on a new day).
 fn due_schedules(schedules: &[HomeScheduleConfig], last: u32, now: u32) -> Vec<usize> {
     schedules
         .iter()
@@ -2901,6 +2918,11 @@ mod tests {
         // Across midnight.
         assert_eq!(due_schedules(&schedules, 1439, 0), vec![2]);
         assert_eq!(due_schedules(&schedules, 1438, 1), vec![2]);
+        // Midnight moves the clock on; the autumn clock change does not.
+        assert!(clock_advanced(1439, 0, true));
+        assert!(!clock_advanced(119, 60, false));
+        assert!(!clock_advanced(360, 360, false));
+        assert!(clock_advanced(119, 180, false));
     }
 
     #[test]
