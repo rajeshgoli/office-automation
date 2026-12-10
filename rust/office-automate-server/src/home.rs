@@ -74,6 +74,31 @@ impl HouseDirection {
             Self::Cool => ZoneMode::Cool,
         }
     }
+
+    /// The Kumo mode a unit runs in this direction.
+    fn unit_mode(self) -> &'static str {
+        match self {
+            Self::Heat => "heat",
+            Self::Cool => "cool",
+        }
+    }
+
+    /// Whether a unit in this Kumo mode runs the other way. The outdoor unit
+    /// serves one direction at a time.
+    fn opposed_by(self, unit_mode: &str) -> bool {
+        match self {
+            Self::Heat => matches!(unit_mode, "cool" | "dry"),
+            Self::Cool => unit_mode == "heat",
+        }
+    }
+}
+
+/// The mode OA last knows a unit to be in: the mode it just commanded until
+/// Kumo reports it, else the reported one.
+fn known_unit_mode<'a>(zone: &'a HomeZone, runtime: Option<&'a ZoneRuntime>) -> &'a str {
+    runtime
+        .and_then(|runtime| runtime.expected_mode.as_deref())
+        .unwrap_or(&zone.mode)
 }
 
 /// Which way the house runs. November to March it heats and June to
@@ -1227,6 +1252,23 @@ impl HomeState {
             now,
             direction,
         );
+        // No unit starts in the house's direction while another still runs
+        // the other way: those are stopped first, in the same pass.
+        let starts = matches!(
+            &decision,
+            ZoneDecision::Command { command, .. }
+                if command.mode.as_str() == direction.unit_mode()
+                    && known_unit_mode(zone, Some(&runtime)) != direction.unit_mode()
+        );
+        let opposed = inner.zones.iter().any(|other| {
+            other.serial != serial
+                && direction.opposed_by(known_unit_mode(other, inner.runtime.get(&other.serial)))
+        });
+        let decision = if starts && opposed {
+            ZoneDecision::Idle("waiting for rooms running the other way to stop".to_string())
+        } else {
+            decision
+        };
         Some((zone.clone(), settings, direction, decision))
     }
 
@@ -1278,13 +1320,17 @@ impl HomeState {
 
     pub async fn run_automation(&self) {
         let _guard = self.command_lock.lock().await;
-        self.update_direction();
-        let serials: Vec<String> = self
-            .read()
-            .zones
-            .iter()
-            .map(|zone| zone.serial.clone())
-            .collect();
+        let direction = self.update_direction();
+        // Rooms running against the house's direction go first, so they stop
+        // before any room starts the new way.
+        let serials: Vec<String> = {
+            let inner = self.read();
+            let mut zones: Vec<&HomeZone> = inner.zones.iter().collect();
+            zones.sort_by_key(|zone| {
+                !direction.opposed_by(known_unit_mode(zone, inner.runtime.get(&zone.serial)))
+            });
+            zones.iter().map(|zone| zone.serial.clone()).collect()
+        };
 
         for serial in serials {
             // Decide each zone just before acting on it: a settings change
@@ -1827,9 +1873,12 @@ pub fn decide_zone(
     if runtime.manual_hold_until.is_some_and(|until| until > now) {
         return idle("holding after a change in the Kumo app");
     }
+    // A unit running against the house's direction is not left to finish
+    // its wait: the outdoor unit can only go one way.
     if runtime
         .last_command_at
         .is_some_and(|at| now - at < config.min_action_interval_seconds as f64)
+        && !direction.opposed_by(&zone.mode)
     {
         return idle("waiting after the last change");
     }
@@ -1920,6 +1969,7 @@ fn decide_thermostat_zone(
         return idle(&format!("the unit holds {target_f}F"));
     }
     if !unit_matches
+        && !direction.opposed_by(&zone.mode)
         && runtime
             .last_command_at
             .is_some_and(|at| now - at < config.min_action_interval_seconds as f64)
@@ -2354,6 +2404,97 @@ mod tests {
             HouseDirection::Heat,
         );
         assert_eq!(commanded_mode(&decision), None);
+    }
+
+    #[test]
+    fn a_unit_running_against_the_house_is_stopped_despite_the_wait() {
+        let settings = enabled_settings();
+        let recent = ZoneRuntime {
+            last_command_at: Some(NOW - 60.0),
+            ..ZoneRuntime::default()
+        };
+        // Cooling a minute ago, and now the house heats: stop it.
+        let decision = decide_zone(
+            &zone("cool"),
+            &settings,
+            Some(&reading_f(70.0)),
+            &recent,
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
+        );
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Off));
+        // A room without a monitor switches over at once too.
+        let thermostat = HomeZoneSettings {
+            sensor_mac: None,
+            ..settings
+        };
+        let decision = decide_zone(
+            &zone("cool"),
+            &thermostat,
+            None,
+            &recent,
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
+        );
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
+        // A Kumo-app hold is still respected.
+        let held = ZoneRuntime {
+            manual_hold_until: Some(NOW + 60.0),
+            ..recent
+        };
+        let decision = decide_zone(
+            &zone("cool"),
+            &settings,
+            Some(&reading_f(70.0)),
+            &held,
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
+        );
+        assert_eq!(commanded_mode(&decision), None);
+    }
+
+    #[test]
+    fn no_room_starts_the_new_way_while_another_runs_the_old_way() {
+        let mut cold = zone("off");
+        cold.serial = "COLD".into();
+        let mut cooling = zone("cool");
+        cooling.serial = "COOLING".into();
+        let (home, _dir) = test_home(vec![cold, cooling], &[]);
+        let thermostat = HomeZoneSettings {
+            sensor_mac: None,
+            ..enabled_settings()
+        };
+        {
+            let mut inner = home.write();
+            inner.direction = Some(HouseDirection::Heat);
+            inner
+                .settings
+                .zones
+                .insert("COLD".into(), thermostat.clone());
+            // The cooling room is held from the Kumo app, so it keeps cooling.
+            inner
+                .runtime
+                .entry("COOLING".into())
+                .or_default()
+                .manual_hold_until = Some(unix_now() + 600.0);
+        }
+        let (_, _, _, decision) = home.decide_zone_now("COLD", unix_now()).unwrap();
+        assert_eq!(
+            decision,
+            ZoneDecision::Idle("waiting for rooms running the other way to stop".into())
+        );
+
+        // Once OA has stopped it, the cold room starts.
+        home.write()
+            .runtime
+            .get_mut("COOLING")
+            .unwrap()
+            .expected_mode = Some("off".into());
+        let (_, _, _, decision) = home.decide_zone_now("COLD", unix_now()).unwrap();
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
     }
 
     #[test]
