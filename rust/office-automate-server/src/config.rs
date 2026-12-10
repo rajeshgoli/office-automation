@@ -194,6 +194,8 @@ pub struct HomeConfig {
     pub scenes: Vec<HomeSceneConfig>,
     /// Rooms the apps turn on or off together, such as Bedrooms.
     pub groups: Vec<HomeGroupConfig>,
+    /// Rooms set at times of day, every day, the way a scene sets them.
+    pub schedules: Vec<HomeScheduleConfig>,
     pub alerts: HomeAlertConfig,
     pub pollen: HomePollenConfig,
     /// Filled from the top-level `philips_home_access:` section.
@@ -231,6 +233,15 @@ pub struct HomeSceneConfig {
     /// The phone running the scene also turns on its nightlight (a
     /// Bluetooth Hatch Rest the phone talks to directly).
     pub nightlight: bool,
+    pub rooms: Vec<HomeSceneRoomConfig>,
+}
+
+/// At `at` (local `HH:MM`, every day) the rooms are set as listed. A room
+/// changed in the Kumo app or on the remote is set too.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeScheduleConfig {
+    pub at: String,
     pub rooms: Vec<HomeSceneRoomConfig>,
 }
 
@@ -332,6 +343,7 @@ impl Default for HomeConfig {
             sensors: Vec::new(),
             scenes: Vec::new(),
             groups: Vec::new(),
+            schedules: Vec::new(),
             alerts: HomeAlertConfig::default(),
             pollen: HomePollenConfig::default(),
             lock: PhilipsHomeAccessConfig::default(),

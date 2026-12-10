@@ -522,6 +522,16 @@ fun RoomSheet(
                 )
             }
 
+            if (zone.pausedByKumo) {
+                Spacer(Modifier.height(20.dp))
+                Notice(
+                    "Changed in the Kumo app or on the remote. OA leaves this room alone until you change it here.",
+                    HomeColors.Heat,
+                )
+                TextButton(onClick = onResume) {
+                    Text("Let OA run it", color = HomeColors.Heat, fontWeight = FontWeight.SemiBold)
+                }
+            }
             zone.manualHoldUntil?.let { until ->
                 Spacer(Modifier.height(20.dp))
                 Notice(
