@@ -55,9 +55,9 @@ class HomeFormatTest {
     @Test
     fun thisPhonesRoomNamesReplaceTheHeatPumps() {
         val snapshot = HouseSnapshot(
-            zones = listOf(HouseZone(serial = "A", name = "kids bedroom"), HouseZone(serial = "B", name = "Den")),
+            zones = listOf(HouseZone(serial = "A", name = "guest room"), HouseZone(serial = "B", name = "Den")),
         )
-        val named = snapshot.withRoomNames(mapOf("A" to "Kids room"))
-        assertEquals(listOf("Kids room", "Den"), named.zones.map { it.name })
+        val named = snapshot.withRoomNames(mapOf("A" to "Guest suite"))
+        assertEquals(listOf("Guest suite", "Den"), named.zones.map { it.name })
     }
 }

@@ -1702,13 +1702,13 @@ mod tests {
         let mut a = zone("off");
         a.name = "Living room".into();
         let mut b = zone("off");
-        b.name = "Kids bedroom".into();
+        b.name = "Guest room".into();
         let mut c = zone("off");
-        c.name = "Sunroom".into();
+        c.name = "Study".into();
         let zones = vec![a, b, c];
-        let ordered = order_zones(&zones, &["kids BEDROOM".to_string()]);
+        let ordered = order_zones(&zones, &["guest ROOM".to_string()]);
         let names: Vec<&str> = ordered.iter().map(|zone| zone.name.as_str()).collect();
-        assert_eq!(names, ["Kids bedroom", "Living room", "Sunroom"]);
+        assert_eq!(names, ["Guest room", "Living room", "Study"]);
     }
 
     #[test]
