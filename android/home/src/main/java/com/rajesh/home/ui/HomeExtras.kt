@@ -248,9 +248,9 @@ private val heartColors = listOf(
     Color(0xFFE0115F),
 )
 
-/** A shower of hearts over everything, each time [trigger] goes up. */
+/** A shower of hearts over everything, once each time [trigger] goes up and [claim] agrees. */
 @Composable
-fun HeartsRain(trigger: Int) {
+fun HeartsRain(trigger: Int, claim: (Int) -> Boolean) {
     if (trigger == 0) return
     val heartPath = remember {
         // The Material heart, in a 24-unit box.
@@ -263,6 +263,7 @@ fun HeartsRain(trigger: Int) {
     var elapsed by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(trigger) {
+        if (!claim(trigger)) return@LaunchedEffect
         val random = Random(System.nanoTime())
         hearts = List(48) {
             FallingHeart(

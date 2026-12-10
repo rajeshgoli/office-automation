@@ -96,6 +96,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** Goes up by one each time hearts should rain on this screen. */
     private val _heartsRain = MutableStateFlow(0)
     val heartsRain: StateFlow<Int> = _heartsRain
+    private var heartsRainPlayed = 0
+
+    /**
+     * Whether shower [trigger] should play now. The counter outlives the
+     * screen, so without this, coming back from Settings or a rotation would
+     * replay the last shower.
+     */
+    fun claimHeartsRain(trigger: Int): Boolean {
+        if (trigger <= heartsRainPlayed) return false
+        heartsRainPlayed = trigger
+        return true
+    }
 
     /** The last 24 hours of rooms whose sheet was opened, by zone serial. */
     private val _history = MutableStateFlow<Map<String, ZoneHistory>>(emptyMap())

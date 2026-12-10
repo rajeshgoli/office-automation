@@ -280,7 +280,7 @@ fun HomeScreen(
             )
         }
 
-        HeartsRain(heartsRain)
+        HeartsRain(heartsRain, viewModel::claimHeartsRain)
     }
 }
 
