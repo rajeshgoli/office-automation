@@ -81,6 +81,10 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         )
     }
 
+    suspend fun setPlug(id: String, on: Boolean) {
+        post("house/plugs/${encode(id)}", buildJsonObject { put("on", on) })
+    }
+
     private suspend fun post(path: String, body: JsonObject) {
         request(path, body)
     }

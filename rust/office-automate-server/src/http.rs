@@ -448,6 +448,7 @@ fn router_from_state(state: AppState) -> Router {
         .route("/house/lock", post(house_door_lock))
         .route("/house/scenes/{id}", post(house_scene))
         .route("/house/hearts", post(house_hearts))
+        .route("/house/plugs/{id}", post(house_plug))
         .route("/house/zones/{serial}/history", get(house_zone_history))
         .route("/history", get(history))
         .route("/history/sessions", get(history_sessions))
@@ -611,6 +612,7 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     let _home_task = crate::home::start_home_poll(app_state.home.clone());
     let _door_lock_task = crate::home::start_door_lock_poll(app_state.home.clone());
     let _pollen_task = crate::home::start_pollen_poll(app_state.home.clone());
+    let _plug_task = crate::home::start_plug_poll(app_state.home.clone());
     let yolink_hvac_trigger: yolink::DeviceIngressHook = Arc::new({
         let app_state = app_state.clone();
         let runtime_handle = runtime_handle.clone();
@@ -2276,6 +2278,39 @@ async fn house_door_lock(
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(error) => {
             tracing::warn!("front door lock command failed: {error:#}");
+            house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HousePlugPayload {
+    on: bool,
+}
+
+async fn house_plug(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    user: Option<Extension<AuthenticatedUser>>,
+    Json(payload): Json<HousePlugPayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    if !state.home.has_plugs() {
+        return house_error(StatusCode::NOT_FOUND, "no smart plugs are configured");
+    }
+    let requested_by = user
+        .map(|Extension(user)| user.email)
+        .unwrap_or_else(|| "unknown".to_string());
+    match state
+        .home
+        .command_plug(&id, payload.on, &requested_by)
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => {
+            tracing::warn!("smart plug command failed: {error:#}");
             house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"))
         }
     }

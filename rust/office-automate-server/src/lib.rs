@@ -12,6 +12,7 @@ pub mod erv;
 pub mod home;
 pub mod home_alerts;
 pub mod http;
+pub mod hubspace;
 pub mod hvac;
 pub mod lan;
 pub mod migration;

@@ -95,6 +95,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** The scene running now, by id. */
     private val _sceneBusy = MutableStateFlow<String?>(null)
     val sceneBusy: StateFlow<String?> = _sceneBusy
+    /** The plug a command is on its way to. */
+    private val _plugBusy = MutableStateFlow<String?>(null)
+    val plugBusy: StateFlow<String?> = _plugBusy
 
     /** What the last scene did, in a sentence, until shown. */
     private val _sceneResult = MutableStateFlow<String?>(null)
@@ -265,6 +268,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             _lockBusy.value = false
             refresh()
+        }
+    }
+
+    fun setPlug(id: String, on: Boolean) {
+        if (_plugBusy.value != null) return
+        _plugBusy.value = id
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.setPlug(id, on) }
+                .onSuccess {
+                    _snapshot.update { current ->
+                        current?.copy(plugs = current.plugs.map { if (it.id == id) it.copy(on = on) else it })
+                    }
+                }
+                .onFailure { e -> _commandError.value = "Couldn't turn it ${if (on) "on" else "off"}: ${e.message}" }
+            _plugBusy.value = null
         }
     }
 

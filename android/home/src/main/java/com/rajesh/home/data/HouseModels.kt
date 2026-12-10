@@ -31,6 +31,17 @@ data class HouseSnapshot(
     val pollen: HousePollen? = null,
     /** The last hearts someone sent. */
     val hearts: HouseHearts? = null,
+    /** Smart plugs, such as a lamp; empty when none are configured. */
+    val plugs: List<HousePlug> = emptyList(),
+)
+
+@Serializable
+data class HousePlug(
+    val id: String,
+    val name: String,
+    /** Null until the cloud has reported it. */
+    val on: Boolean? = null,
+    val available: Boolean = true,
 )
 
 @Serializable

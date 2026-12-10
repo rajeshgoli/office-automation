@@ -28,6 +28,7 @@ use crate::{
     config::{AppConfig, HomeConfig, MitsubishiConfig},
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
+    hubspace::{HubspaceClient, Plug},
     hvac::{
         HvacControlMode, HvacModeCommand, parse_kumo_adapter_status, read_kumo_site_zones,
         send_kumo_zone_command,
@@ -294,6 +295,8 @@ struct HomeInner {
     hearts: Option<Hearts>,
     /// Which way the house runs, chosen at each pass.
     direction: Option<HouseDirection>,
+    plugs: Vec<Plug>,
+    plugs_error: Option<String>,
 }
 
 /// The last hearts someone sent: every other phone rains hearts once.
@@ -451,6 +454,8 @@ pub struct HomeState {
     door_lock: Option<Arc<PhilipsClient>>,
     /// Serializes lock commands.
     door_lock_commands: Arc<AsyncMutex<()>>,
+    /// Smart plugs, when `hubspace` is configured.
+    plugs: Option<Arc<HubspaceClient>>,
     /// Unix seconds the server started; a monitor never heard from counts as
     /// silent since then.
     started_at: f64,
@@ -497,6 +502,9 @@ pub struct HomeSnapshot {
     /// first fetch.
     pub pollen: Option<PollenToday>,
     pub hearts: Option<Hearts>,
+    /// Smart plugs; empty when none are configured or before the first poll.
+    pub plugs: Vec<Plug>,
+    pub plugs_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -545,6 +553,7 @@ impl HomeState {
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: door_lock_client(&config.home),
             door_lock_commands: Arc::new(AsyncMutex::new(())),
+            plugs: plugs_client(&config.home),
             started_at: unix_now(),
         }
     }
@@ -720,6 +729,8 @@ impl HomeState {
             alerts,
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
+            plugs: inner.plugs.clone(),
+            plugs_error: inner.plugs_error.clone(),
         }
     }
 
@@ -949,6 +960,77 @@ impl HomeState {
                 self.write().pollen_error = Some(format!("{error:#}"));
             }
         }
+    }
+
+    pub fn has_plugs(&self) -> bool {
+        self.plugs.is_some()
+    }
+
+    /// Reads the plugs from the HubSpace cloud.
+    pub async fn refresh_plugs(&self) {
+        let Some(client) = self.plugs.clone() else {
+            return;
+        };
+        let result = client.plugs().await;
+        let mut inner = self.write();
+        match result {
+            Ok(plugs) => {
+                inner.plugs = plugs;
+                inner.plugs_error = None;
+            }
+            Err(error) => {
+                tracing::warn!("smart plug poll failed: {error:#}");
+                inner.plugs_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    /// Turns a plug on or off from the apps. Never called by automation.
+    pub async fn command_plug(&self, id: &str, on: bool, requested_by: &str) -> Result<()> {
+        let client = self
+            .plugs
+            .clone()
+            .ok_or_else(|| anyhow!("no smart plugs are configured"))?;
+        let known = self.read().plugs.iter().find(|plug| plug.id == id).cloned();
+        let plug = match known {
+            Some(plug) => plug,
+            None => client
+                .plugs()
+                .await?
+                .into_iter()
+                .find(|plug| plug.id == id)
+                .ok_or_else(|| anyhow!("no smart plug {id}"))?,
+        };
+        let result = client.set_power(&plug, on).await;
+        let action = if on { "on" } else { "off" };
+        let row = HomeActionRow {
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            zone_serial: format!("plug-{}", plug.id),
+            zone_name: Some(plug.name.clone()),
+            action: if result.is_ok() {
+                format!("plug {action}")
+            } else {
+                format!("plug {action} failed")
+            },
+            setpoint_c: None,
+            temp_c: None,
+            source: "manual".to_string(),
+            reason: Some(format!("Home tab ({requested_by})")),
+        };
+        if let Err(error) = db::insert_home_action(&self.database_path, &row) {
+            tracing::warn!("failed to log smart plug command: {error:#}");
+        }
+        result?;
+        tracing::info!("smart plug {} turned {action} by {requested_by}", plug.name);
+        if let Some(current) = self.write().plugs.iter_mut().find(|plug| plug.id == id) {
+            current.on = Some(on);
+        }
+        let home = self.clone();
+        tokio::spawn(async move {
+            time::sleep(Duration::from_secs(PLUG_CONFIRM_DELAY_SECONDS)).await;
+            home.refresh_plugs().await;
+        });
+        Ok(())
     }
 
     pub fn has_door_lock(&self) -> bool {
@@ -1552,6 +1634,36 @@ impl HomeState {
 const LOCK_ACTION_ID: &str = "front-door-lock";
 const LOCK_COMMAND_INTERVAL_SECONDS: f64 = 5.0;
 const LOCK_CONFIRM_DELAY_SECONDS: u64 = 15;
+const PLUG_CONFIRM_DELAY_SECONDS: u64 = 5;
+
+fn plugs_client(config: &HomeConfig) -> Option<Arc<HubspaceClient>> {
+    if !config.enabled || !config.hubspace.is_configured() {
+        return None;
+    }
+    match HubspaceClient::new(&config.hubspace) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(error) => {
+            tracing::warn!("smart plugs disabled: {error:#}");
+            None
+        }
+    }
+}
+
+/// Polls the smart plugs' state.
+pub fn start_plug_poll(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.has_plugs() {
+        return None;
+    }
+    let interval_seconds = home.config.hubspace.poll_interval_seconds.max(15);
+    Some(tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            home.refresh_plugs().await;
+        }
+    }))
+}
 
 fn door_lock_client(config: &HomeConfig) -> Option<Arc<PhilipsClient>> {
     if !config.enabled || !config.lock.is_configured() {
@@ -2346,6 +2458,7 @@ mod tests {
             database_path,
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: None,
+            plugs: None,
             door_lock_commands: Arc::new(AsyncMutex::new(())),
             started_at: 0.0,
         };

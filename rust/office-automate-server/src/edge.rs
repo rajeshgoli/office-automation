@@ -254,6 +254,7 @@ fn router_from_state(state: EdgeState) -> Router {
         .route("/house/lock", post(forward_post))
         .route("/house/scenes/{id}", post(forward_post))
         .route("/house/hearts", post(forward_post))
+        .route("/house/plugs/{id}", post(forward_post))
         .route("/house/zones/{serial}/history", get(forward_get))
         .route("/history", get(forward_get))
         .route("/history/sessions", get(forward_get))
@@ -785,7 +786,7 @@ fn is_house_control_route(path: &str) -> bool {
         }
         ["", "house", "sensors", mac] => plain(mac),
         ["", "house", "lock"] | ["", "house", "hearts"] => true,
-        ["", "house", "scenes", id] => plain(id),
+        ["", "house", "scenes", id] | ["", "house", "plugs", id] => plain(id),
         _ => false,
     }
 }
@@ -1362,6 +1363,18 @@ qingping:
             "/house/zones/SERIAL123/settings"
         ));
         assert!(is_allowed_controller_route(&Method::POST, "/house/lock"));
+        assert!(is_allowed_controller_route(
+            &Method::POST,
+            "/house/plugs/abc123"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::POST,
+            "/house/plugs/../x"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::GET,
+            "/house/plugs/abc123"
+        ));
         assert!(is_control_route(&Method::POST, "/house/lock"));
         assert!(!is_allowed_controller_route(&Method::GET, "/house/lock"));
         assert!(!is_allowed_controller_route(

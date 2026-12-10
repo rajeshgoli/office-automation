@@ -80,6 +80,8 @@ fun HomeScreen(
     var openSerial by rememberSaveable { mutableStateOf<String?>(null) }
     var areaOpen by rememberSaveable { mutableStateOf(false) }
     var nightlightOpen by rememberSaveable { mutableStateOf(false) }
+    var openPlug by rememberSaveable { mutableStateOf<String?>(null) }
+    val plugBusy by viewModel.plugBusy.collectAsState()
     val nightlight by viewModel.nightlight.collectAsState()
     val nightlightGoodnight by viewModel.nightlightGoodnight.collectAsState()
 
@@ -314,6 +316,11 @@ fun HomeScreen(
                     }
                 }
             }
+
+            // Below the nightlight: smart plugs, such as a lamp.
+            items(current.plugs, key = { "plug-${it.id}" }, span = { GridItemSpan(maxLineSpan) }) { plug ->
+                PlugTile(plug, busy = plugBusy == plug.id) { openPlug = plug.id }
+            }
         }
 
         val open = current?.zones?.firstOrNull { it.serial == openSerial }
@@ -359,6 +366,17 @@ fun HomeScreen(
                 onRetry = viewModel::refreshNightlight,
                 onChoose = viewModel::chooseNightlight,
                 onDismiss = { nightlightOpen = false },
+            )
+        }
+
+        val plug = current?.plugs?.firstOrNull { it.id == openPlug }
+        if (plug != null) {
+            PlugSheet(
+                plug = plug,
+                busy = plugBusy == plug.id,
+                error = commandError,
+                onSet = { on -> viewModel.setPlug(plug.id, on) },
+                onDismiss = { openPlug = null },
             )
         }
 

@@ -199,6 +199,9 @@ pub struct HomeConfig {
     /// Filled from the top-level `philips_home_access:` section.
     #[serde(skip)]
     pub lock: PhilipsHomeAccessConfig,
+    /// Filled from the top-level `hubspace:` section.
+    #[serde(skip)]
+    pub hubspace: HubspaceConfig,
 }
 
 /// Rooms turned on or off together from one tile in the apps.
@@ -332,7 +335,59 @@ impl Default for HomeConfig {
             alerts: HomeAlertConfig::default(),
             pollen: HomePollenConfig::default(),
             lock: PhilipsHomeAccessConfig::default(),
+            hubspace: HubspaceConfig::default(),
         }
+    }
+}
+
+/// Smart plugs on a HubSpace account, switched from the apps.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HubspaceConfig {
+    pub email: String,
+    pub password: String,
+    pub poll_interval_seconds: u64,
+    /// Plugs to show, in this order. Empty shows every plug on the account
+    /// under its HubSpace name.
+    pub plugs: Vec<HubspacePlugConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HubspacePlugConfig {
+    /// What the apps call it; empty keeps the HubSpace name.
+    pub name: String,
+    /// The plug's name in the HubSpace app, case-insensitive.
+    pub device: String,
+}
+
+impl HubspaceConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.email.trim().is_empty() && !self.password.is_empty()
+    }
+}
+
+impl Default for HubspaceConfig {
+    fn default() -> Self {
+        Self {
+            email: String::new(),
+            password: String::new(),
+            poll_interval_seconds: 60,
+            plugs: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for HubspaceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |value: &str| if value.is_empty() { "" } else { "<redacted>" };
+        formatter
+            .debug_struct("HubspaceConfig")
+            .field("email", &redacted(&self.email))
+            .field("password", &redacted(&self.password))
+            .field("poll_interval_seconds", &self.poll_interval_seconds)
+            .field("plugs", &self.plugs)
+            .finish()
     }
 }
 
@@ -952,6 +1007,7 @@ struct FileConfig {
     qingping: QingpingConfig,
     home: HomeConfig,
     philips_home_access: PhilipsHomeAccessConfig,
+    hubspace: HubspaceConfig,
     yolink: YoLinkConfig,
     artifacts: ArtifactConfig,
     cloudflare_access: CloudflareAccessConfig,
@@ -1393,6 +1449,7 @@ impl AppConfig {
             qingping: file_config.qingping,
             home: HomeConfig {
                 lock: file_config.philips_home_access,
+                hubspace: file_config.hubspace,
                 ..file_config.home
             },
             yolink: file_config.yolink,
