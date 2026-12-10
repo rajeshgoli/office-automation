@@ -15,11 +15,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bed
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Grass
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.MeetingRoom
 import androidx.compose.material.icons.rounded.Park
 import androidx.compose.material.icons.rounded.Spa
 import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material.icons.rounded.Weekend
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -93,38 +97,69 @@ fun SceneTile(scene: HouseScene, busy: Boolean, enabled: Boolean, onRun: () -> U
     }
 }
 
+private fun groupIcon(group: HouseGroup): ImageVector {
+    val words = (group.id + " " + group.name).lowercase()
+    return when {
+        "bed" in words -> Icons.Rounded.Bed
+        "living" in words -> Icons.Rounded.Weekend
+        "house" in words || "home" in words -> Icons.Rounded.Home
+        else -> Icons.Rounded.MeetingRoom
+    }
+}
+
 /**
- * Rooms turned on or off together. [onCount] of [roomCount] rooms are on now;
- * On brings the rest to their one-tap setting.
+ * Rooms turned on or off together, a sibling of the scene tiles. [onCount] of
+ * [roomCount] rooms are on now; On brings the rest to their one-tap setting.
  */
 @Composable
 fun GroupTile(
     group: HouseGroup,
     onCount: Int,
     roomCount: Int,
+    direction: String?,
     onSet: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val allOn = onCount == roomCount
+    val onColor = directionColor(direction)
     Tile(modifier = modifier) {
         Column {
-            Text(
-                group.name,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = HomeColors.Label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                when {
-                    onCount == 0 -> "Off"
-                    allOn -> if (roomCount == 1) "On" else "All on"
-                    else -> "$onCount of $roomCount on"
-                },
-                fontSize = 13.sp,
-                color = if (onCount == 0) HomeColors.Secondary else HomeColors.Auto,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (onCount > 0) onColor else HomeColors.TileRaised),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        groupIcon(group),
+                        contentDescription = null,
+                        tint = if (onCount > 0) Color.White else HomeColors.Secondary,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text(
+                        group.name,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = HomeColors.Label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        when {
+                            onCount == 0 -> "Off"
+                            allOn -> if (roomCount == 1) "On" else "All on"
+                            else -> "$onCount of $roomCount on"
+                        },
+                        fontSize = 13.sp,
+                        color = HomeColors.Secondary,
+                    )
+                }
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GroupButton("On", lit = allOn, modifier = Modifier.weight(1f)) { onSet(true) }

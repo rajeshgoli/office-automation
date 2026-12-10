@@ -242,21 +242,24 @@ fun HomeScreen(
                 }
             }
 
+            // Rooms turned on or off together sit with the scenes: one tap for
+            // a part of the house.
+            current.groups.forEach { group ->
+                val rooms = current.zones.filter { it.serial in group.serials }
+                val wide = current.groups.size % 2 == 1 && group == current.groups.last()
+                item(key = "group-${group.id}", span = { GridItemSpan(if (wide) maxLineSpan else 1) }) {
+                    GroupTile(
+                        group = group,
+                        onCount = rooms.count { modeOf(it) != RoomMode.Off },
+                        roomCount = rooms.size,
+                        direction = current.direction,
+                        onSet = { on -> viewModel.setGroup(group, on) },
+                    )
+                }
+            }
+
             if (current.zones.isNotEmpty()) {
                 fullWidth("climate") { SectionTitle("Climate") }
-
-                current.groups.forEach { group ->
-                    val rooms = current.zones.filter { it.serial in group.serials }
-                    val wide = current.groups.size % 2 == 1 && group == current.groups.last()
-                    item(key = "group-${group.id}", span = { GridItemSpan(if (wide) maxLineSpan else 1) }) {
-                        GroupTile(
-                            group = group,
-                            onCount = rooms.count { modeOf(it) != RoomMode.Off },
-                            roomCount = rooms.size,
-                            onSet = { on -> viewModel.setGroup(group, on) },
-                        )
-                    }
-                }
 
                 // The server puts the room used most first.
                 items(current.zones, key = { "zone-${it.serial}" }) { zone ->
@@ -285,6 +288,7 @@ fun HomeScreen(
                 bandHalfWidthF = current.bandHalfWidthF,
                 minTargetF = current.minTargetTempF,
                 maxTargetF = current.maxTargetTempF,
+                direction = current.direction,
                 onMode = { mode -> viewModel.setRoomMode(open, mode) },
                 onNudge = { delta -> viewModel.nudgeTarget(open, delta) },
                 onResume = { viewModel.resumeZone(open) },

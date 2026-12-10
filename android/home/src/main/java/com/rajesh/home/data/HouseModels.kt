@@ -21,6 +21,8 @@ data class HouseSnapshot(
     val scenes: List<HouseScene> = emptyList(),
     /** Rooms turned on or off together, such as Bedrooms. */
     val groups: List<HouseGroup> = emptyList(),
+    /** "heat" or "cool": one outdoor unit serves every room, so they all go one way. */
+    val direction: String? = null,
     /** Conditions worth a notification; a phone notifies once per id. */
     val alerts: List<HouseAlert> = emptyList(),
     /** Today's outdoor pollen; absent without a pollen API key. */
@@ -129,8 +131,8 @@ data class HouseSensor(
 /** What a room is set to. */
 enum class RoomMode(val wire: String, val label: String) {
     Off("off", "Off"),
-    /** Heats or cools, whichever the room needs. */
-    Auto("auto", "Auto"),
+    /** On: heats or cools with the rest of the house. */
+    Auto("auto", "On"),
     Heat("heat", "Heat"),
     Cool("cool", "Cool");
 

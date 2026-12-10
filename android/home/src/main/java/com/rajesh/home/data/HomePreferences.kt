@@ -31,7 +31,8 @@ data class QuickOn(
     val mode: String = RoomMode.Auto.wire,
     @SerialName("target_temp_f") val targetTempF: Int = 70,
 ) {
-    val roomMode: RoomMode get() = RoomMode.fromWire(mode).takeIf { it != RoomMode.Off } ?: RoomMode.Auto
+    /** Always on: the house decides between heat and cool. */
+    val roomMode: RoomMode get() = RoomMode.Auto
 }
 
 /** Kinds of notification a phone can turn off, each covering some alert kinds. */

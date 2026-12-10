@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use chrono::Local;
+use chrono::{Datelike, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
@@ -49,10 +49,75 @@ const DEFAULT_TARGET_TEMP_F: i64 = 68;
 /// A room set to heat starts this far below its set temperature and stops
 /// this far above it (the other way round for cool).
 const BAND_HALF_WIDTH_F: f64 = 1.5;
-/// Half the gap between the heat and cool setpoints when a room without a
-/// monitor runs the unit's own auto mode: 1 C either side of the set
-/// temperature, so the unit has a 2 C deadband to rest in.
-const THERMOSTAT_AUTO_HALF_GAP_C: f64 = 1.0;
+/// Below this the house reads as cold.
+const COLD_F: f64 = 68.0;
+/// Above this the house reads as hot.
+const HOT_F: f64 = 82.0;
+/// Between seasons the house heats below this average and cools above it,
+/// switching only once the average is this far past it.
+const DIRECTION_SWITCH_MARGIN_F: f64 = 2.0;
+
+/// One outdoor unit serves every room, so the whole house either heats or
+/// cools; no two rooms may run opposite ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HouseDirection {
+    Heat,
+    Cool,
+}
+
+impl HouseDirection {
+    fn zone_mode(self) -> ZoneMode {
+        match self {
+            Self::Heat => ZoneMode::Heat,
+            Self::Cool => ZoneMode::Cool,
+        }
+    }
+}
+
+/// Which way the house runs. November to March it heats and June to
+/// September it cools, unless the rooms average hot or cold against the
+/// season. In April, May and October it goes by the average: heat when it
+/// is nearer cold than hot. With no readings it keeps its last direction,
+/// else heats.
+pub fn choose_direction(
+    month: u32,
+    average_f: Option<f64>,
+    previous: Option<HouseDirection>,
+) -> HouseDirection {
+    use HouseDirection::{Cool, Heat};
+    let Some(average_f) = average_f else {
+        return previous.unwrap_or(match month {
+            6..=9 => Cool,
+            _ => Heat,
+        });
+    };
+    match month {
+        11 | 12 | 1..=3 => {
+            if average_f > HOT_F {
+                Cool
+            } else {
+                Heat
+            }
+        }
+        6..=9 => {
+            if average_f < COLD_F {
+                Heat
+            } else {
+                Cool
+            }
+        }
+        _ => {
+            let middle = (COLD_F + HOT_F) / 2.0;
+            match previous {
+                Some(Cool) if average_f > middle - DIRECTION_SWITCH_MARGIN_F => Cool,
+                Some(Heat) if average_f < middle + DIRECTION_SWITCH_MARGIN_F => Heat,
+                _ if average_f < middle => Heat,
+                _ => Cool,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HomeSensorReading {
@@ -81,10 +146,11 @@ pub struct HomeZone {
     pub cool_setpoint_c: Option<f64>,
 }
 
-/// What a room is set to. With a paired monitor, OA keeps the room at
-/// `target_temp_f` by switching the unit on and off around it; Auto picks
-/// heat or cool from the reading. Without one, the unit's own thermostat
-/// holds the set temperature.
+/// What a room is set to: off, or on at `target_temp_f`. Auto, heat and cool
+/// all mean on; whether the room heats or cools is the house's
+/// [`HouseDirection`], since one outdoor unit serves every room. With a
+/// paired monitor, OA switches the unit on and off around the set
+/// temperature; without one, the unit's own thermostat holds it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ZoneMode {
@@ -226,6 +292,8 @@ struct HomeInner {
     pollen: Option<PollenToday>,
     pollen_error: Option<String>,
     hearts: Option<Hearts>,
+    /// Which way the house runs, chosen at each pass.
+    direction: Option<HouseDirection>,
 }
 
 /// The last hearts someone sent: every other phone rains hearts once.
@@ -365,6 +433,8 @@ pub struct HomeSnapshot {
     pub lock: Option<HomeLockView>,
     pub scenes: Vec<HomeSceneView>,
     pub groups: Vec<HomeGroupView>,
+    /// Whether the house is heating or cooling; absent before the first pass.
+    pub direction: Option<HouseDirection>,
     /// Conditions the phones notify on, once per id.
     pub alerts: Vec<HomeAlert>,
     /// Today's outdoor pollen; absent without a pollen API key or before the
@@ -582,6 +652,7 @@ impl HomeState {
                 })
                 .collect(),
             groups,
+            direction: inner.direction,
             alerts,
             pollen: inner.pollen.clone(),
             hearts: inner.hearts,
@@ -986,8 +1057,9 @@ impl HomeState {
         &self,
         serial: &str,
         now: f64,
-    ) -> Option<(HomeZone, HomeZoneSettings, ZoneDecision)> {
+    ) -> Option<(HomeZone, HomeZoneSettings, HouseDirection, ZoneDecision)> {
         let inner = self.read();
+        let direction = inner.direction.unwrap_or(HouseDirection::Heat);
         let zone = inner.zones.iter().find(|zone| zone.serial == serial)?;
         let settings = inner
             .settings
@@ -1000,12 +1072,67 @@ impl HomeState {
             .as_ref()
             .and_then(|mac| inner.sensors.get(mac));
         let runtime = inner.runtime.get(serial).cloned().unwrap_or_default();
-        let decision = decide_zone(zone, &settings, sensor, &runtime, &self.config, now);
-        Some((zone.clone(), settings, decision))
+        let decision = decide_zone(
+            zone,
+            &settings,
+            sensor,
+            &runtime,
+            &self.config,
+            now,
+            direction,
+        );
+        Some((zone.clone(), settings, direction, decision))
+    }
+
+    /// The rooms' average temperature: each room's fresh monitor reading, else
+    /// the unit's own.
+    fn average_temp_f(&self, now: f64) -> Option<f64> {
+        let inner = self.read();
+        let temps: Vec<f64> = inner
+            .zones
+            .iter()
+            .filter_map(|zone| {
+                let monitor = inner
+                    .settings
+                    .zones
+                    .get(&zone.serial)
+                    .and_then(|settings| settings.sensor_mac.as_ref())
+                    .and_then(|mac| inner.sensors.get(mac))
+                    .filter(|reading| {
+                        now - reading.received_at <= self.config.sensor_stale_seconds as f64
+                    })
+                    .and_then(|reading| reading.temp_c);
+                monitor.or(zone.room_temp_c)
+            })
+            .map(celsius_to_fahrenheit)
+            .collect();
+        (!temps.is_empty()).then(|| temps.iter().sum::<f64>() / temps.len() as f64)
+    }
+
+    /// Picks the house's direction for this pass.
+    fn update_direction(&self) -> HouseDirection {
+        let average_f = self.average_temp_f(unix_now());
+        let month = Local::now().month();
+        let mut inner = self.write();
+        let previous = inner.direction;
+        let direction = choose_direction(month, average_f, previous);
+        if previous != Some(direction) {
+            tracing::info!(
+                "home: the house now {} (rooms average {:?}F)",
+                match direction {
+                    HouseDirection::Heat => "heats",
+                    HouseDirection::Cool => "cools",
+                },
+                average_f.map(|f| (f * 10.0).round() / 10.0)
+            );
+        }
+        inner.direction = Some(direction);
+        direction
     }
 
     pub async fn run_automation(&self) {
         let _guard = self.command_lock.lock().await;
+        self.update_direction();
         let serials: Vec<String> = self
             .read()
             .zones
@@ -1044,6 +1171,9 @@ impl HomeState {
                 .unwrap_or_default()
         };
         if mode != ZoneMode::Off {
+            if self.read().direction.is_none() {
+                self.update_direction();
+            }
             return self.run_zone(serial, "app").await;
         }
         if zone.mode != "off" {
@@ -1060,7 +1190,7 @@ impl HomeState {
     /// write is logged in the zone's status and returned.
     async fn run_zone(&self, serial: &str, source: &str) -> Result<()> {
         let now = unix_now();
-        let Some((zone, settings, decision)) = self.decide_zone_now(serial, now) else {
+        let Some((zone, settings, direction, decision)) = self.decide_zone_now(serial, now) else {
             return Ok(());
         };
         match decision {
@@ -1089,7 +1219,8 @@ impl HomeState {
                                 .runtime
                                 .entry(zone.serial.clone())
                                 .or_default()
-                                .applied_setting = Some((settings.mode, settings.target_temp_f));
+                                .applied_setting =
+                                Some((direction.zone_mode(), settings.target_temp_f));
                         }
                         self.set_status(&zone.serial, reason.clone());
                         self.log_action(
@@ -1496,13 +1627,14 @@ pub fn decide_zone(
     runtime: &ZoneRuntime,
     config: &HomeConfig,
     now: f64,
+    direction: HouseDirection,
 ) -> ZoneDecision {
     let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
     if settings.mode == ZoneMode::Off {
         return idle("off");
     }
     if settings.sensor_mac.is_none() {
-        return decide_thermostat_zone(zone, settings, runtime, config, now);
+        return decide_thermostat_zone(zone, settings, runtime, config, now, direction);
     }
     let Some(sensor) = sensor else {
         return idle("waiting for the monitor");
@@ -1534,36 +1666,8 @@ pub fn decide_zone(
         action,
         temp_f,
     };
-    match settings.mode {
-        ZoneMode::Off => idle("off"),
-        // Heat below the band and cool above it, each stopping at the set
-        // temperature: the 1.5F either side where nothing runs keeps the
-        // unit from swinging between heat and cool.
-        ZoneMode::Auto => match zone.mode.as_str() {
-            "heat" if temp_f >= target_f => stop("pause heat"),
-            "heat" => idle("heating"),
-            "cool" if temp_f <= target_f => stop("pause cool"),
-            "cool" => idle("cooling"),
-            _ if temp_f <= target_f - width_f => ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Heat,
-                    Some(heat_start_setpoint_c(zone, target_f)),
-                ),
-                action: "start heat",
-                temp_f,
-            },
-            _ if temp_f >= target_f + width_f => ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Cool,
-                    Some(cool_start_setpoint_c(zone, target_f)),
-                ),
-                action: "start cool",
-                temp_f,
-            },
-            "off" => idle("in band"),
-            _ => stop("stop the unit"),
-        },
-        ZoneMode::Heat => {
+    match direction {
+        HouseDirection::Heat => {
             let start = ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Heat,
@@ -1577,12 +1681,12 @@ pub fn decide_zone(
                 "heat" => idle("heating"),
                 _ if temp_f <= target_f - width_f => start,
                 "off" => idle("in band"),
-                // Cool, auto, dry or fan while the room is set to heat, and
-                // no Kumo-app hold is left: the room's setting wins.
+                // Cool, auto, dry or fan while the house heats, and no
+                // Kumo-app hold is left: the house's direction wins.
                 _ => stop("stop the unit"),
             }
         }
-        ZoneMode::Cool => {
+        HouseDirection::Cool => {
             let start = ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Cool,
@@ -1603,14 +1707,15 @@ pub fn decide_zone(
 }
 
 /// A room without a monitor: its set temperature goes to the unit's own
-/// thermostat, and OA only keeps the unit in the room's mode. Auto uses the
-/// unit's dual-setpoint auto around the set temperature.
+/// thermostat, in the house's direction, and OA only keeps the unit in that
+/// mode. Never the unit's own auto, which could cool while the house heats.
 fn decide_thermostat_zone(
     zone: &HomeZone,
     settings: &HomeZoneSettings,
     runtime: &ZoneRuntime,
     config: &HomeConfig,
     now: f64,
+    direction: HouseDirection,
 ) -> ZoneDecision {
     let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
     if !zone.connected {
@@ -1621,26 +1726,21 @@ fn decide_thermostat_zone(
     }
     let target_f = settings.target_temp_f;
     let target_c = round_half_degree(fahrenheit_to_celsius(target_f as f64));
-    let (command, wanted_mode) = match settings.mode {
-        ZoneMode::Off => return idle("off"),
-        ZoneMode::Heat => (
+    if settings.mode == ZoneMode::Off {
+        return idle("off");
+    }
+    let (command, wanted_mode) = match direction {
+        HouseDirection::Heat => (
             HvacModeCommand::new(HvacControlMode::Heat, Some(target_c)),
             "heat",
         ),
-        ZoneMode::Cool => (
+        HouseDirection::Cool => (
             HvacModeCommand::new(HvacControlMode::Cool, Some(target_c)),
             "cool",
         ),
-        ZoneMode::Auto => (
-            HvacModeCommand::auto(
-                target_c - THERMOSTAT_AUTO_HALF_GAP_C,
-                target_c + THERMOSTAT_AUTO_HALF_GAP_C,
-            ),
-            "auto",
-        ),
     };
     let unit_matches = zone.mode == wanted_mode;
-    if unit_matches && runtime.applied_setting == Some((settings.mode, target_f)) {
+    if unit_matches && runtime.applied_setting == Some((direction.zone_mode(), target_f)) {
         return idle(&format!("the unit holds {target_f}F"));
     }
     if !unit_matches
@@ -1789,6 +1889,16 @@ mod tests {
         }
     }
 
+    /// The house heats unless the room is set to cool, so the old per-room
+    /// tests read as before.
+    fn direction_for(settings: &HomeZoneSettings) -> HouseDirection {
+        if settings.mode == ZoneMode::Cool {
+            HouseDirection::Cool
+        } else {
+            HouseDirection::Heat
+        }
+    }
+
     fn decide(mode: &str, temp_f: f64, settings: &HomeZoneSettings) -> ZoneDecision {
         decide_zone(
             &zone(mode),
@@ -1797,6 +1907,7 @@ mod tests {
             &ZoneRuntime::default(),
             &HomeConfig::default(),
             NOW,
+            direction_for(settings),
         )
     }
 
@@ -1851,35 +1962,73 @@ mod tests {
     }
 
     #[test]
-    fn auto_heats_below_the_band_cools_above_it_and_stops_at_the_set_temperature() {
+    fn a_room_follows_the_house_direction_whatever_it_is_set_to() {
+        // Set to 67F and reading 71.4F while the house heats: leave it
+        // alone, never cool it.
+        for mode in [ZoneMode::Auto, ZoneMode::Heat, ZoneMode::Cool] {
+            let settings = HomeZoneSettings {
+                mode,
+                target_temp_f: 67,
+                ..enabled_settings()
+            };
+            let decision = decide_zone(
+                &zone("off"),
+                &settings,
+                Some(&reading_f(71.4)),
+                &ZoneRuntime::default(),
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            );
+            assert!(
+                matches!(decision, ZoneDecision::Idle(_)),
+                "{mode:?}: {decision:?}"
+            );
+        }
+        // A unit left cooling while the house heats is stopped.
         let settings = HomeZoneSettings {
             mode: ZoneMode::Auto,
             ..enabled_settings()
         };
-        assert_eq!(
-            commanded_mode(&decide("off", 68.5, &settings)),
-            Some(HvacControlMode::Heat)
+        let decision = decide_zone(
+            &zone("cool"),
+            &settings,
+            Some(&reading_f(70.0)),
+            &ZoneRuntime::default(),
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
         );
-        assert_eq!(
-            commanded_mode(&decide("off", 71.5, &settings)),
-            Some(HvacControlMode::Cool)
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Off));
+        // And when the house cools, the same room cools above its band.
+        let decision = decide_zone(
+            &zone("off"),
+            &settings,
+            Some(&reading_f(72.0)),
+            &ZoneRuntime::default(),
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Cool,
         );
-        assert_eq!(commanded_mode(&decide("off", 70.9, &settings)), None);
-        assert_eq!(commanded_mode(&decide("heat", 69.9, &settings)), None);
-        assert_eq!(
-            commanded_mode(&decide("heat", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
-        assert_eq!(commanded_mode(&decide("cool", 70.1, &settings)), None);
-        assert_eq!(
-            commanded_mode(&decide("cool", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
-        // The unit in its own auto mode is stopped and left to OA.
-        assert_eq!(
-            commanded_mode(&decide("auto", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Cool));
+    }
+
+    #[test]
+    fn the_house_heats_in_winter_cools_in_summer_and_goes_by_feel_between() {
+        use HouseDirection::{Cool, Heat};
+        assert_eq!(choose_direction(12, Some(71.0), None), Heat);
+        assert_eq!(choose_direction(12, Some(84.0), Some(Heat)), Cool);
+        assert_eq!(choose_direction(8, Some(71.0), None), Cool);
+        assert_eq!(choose_direction(8, Some(65.0), Some(Cool)), Heat);
+        // April: nearer cold than hot heats; a switch needs 2F past 75F.
+        assert_eq!(choose_direction(4, Some(71.0), None), Heat);
+        assert_eq!(choose_direction(4, Some(76.0), Some(Heat)), Heat);
+        assert_eq!(choose_direction(4, Some(77.5), Some(Heat)), Cool);
+        assert_eq!(choose_direction(4, Some(74.0), Some(Cool)), Cool);
+        assert_eq!(choose_direction(4, Some(72.5), Some(Cool)), Heat);
+        // No readings: keep going, else the season's way.
+        assert_eq!(choose_direction(1, None, Some(Cool)), Cool);
+        assert_eq!(choose_direction(7, None, None), Cool);
     }
 
     fn thermostat(unit_mode: &str, mode: ZoneMode, runtime: &ZoneRuntime) -> ZoneDecision {
@@ -1896,6 +2045,7 @@ mod tests {
             runtime,
             &HomeConfig::default(),
             NOW,
+            direction_for(&settings),
         )
     }
 
@@ -1909,11 +2059,11 @@ mod tests {
             }
             other => panic!("expected a command, got {other:?}"),
         }
+        // On (auto) heats with the house: never the unit's own auto.
         match thermostat("off", ZoneMode::Auto, &runtime) {
             ZoneDecision::Command { command, .. } => {
-                assert_eq!(command.mode, HvacControlMode::Auto);
-                assert_eq!(command.heat_setpoint_c, Some(19.0));
-                assert_eq!(command.cool_setpoint_c, Some(21.0));
+                assert_eq!(command.mode, HvacControlMode::Heat);
+                assert_eq!(command.setpoint_c, Some(20.0));
             }
             other => panic!("expected a command, got {other:?}"),
         }
@@ -1991,6 +2141,7 @@ mod tests {
             &ZoneRuntime::default(),
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(decision, ZoneDecision::Idle("monitor is offline".into()));
     }
@@ -2009,6 +2160,7 @@ mod tests {
             &held,
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(commanded_mode(&decision), None);
 
@@ -2023,6 +2175,7 @@ mod tests {
             &recent,
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(commanded_mode(&decision), None);
     }

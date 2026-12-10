@@ -125,7 +125,7 @@ fun SettingsScreen(
                     val preset = quickOn[zone.serial] ?: viewModel.quickOnFor(zone)
                     SettingsRow(
                         title = roomNames[zone.serial] ?: zone.name,
-                        subtitle = "One tap: ${preset.roomMode.label} · ${setTemp(preset.targetTempF, unit)}",
+                        subtitle = "One tap: on at ${setTemp(preset.targetTempF, unit)}",
                         onClick = { editingSerial = zone.serial },
                     )
                 }
@@ -289,16 +289,8 @@ private fun RoomSettingsSheet(
             )
 
             Spacer(Modifier.height(24.dp))
-            SheetLabel("One tap turns it on to")
-            val onModes = listOf(RoomMode.Auto, RoomMode.Heat, RoomMode.Cool)
-            SegmentedControl(
-                options = onModes,
-                selected = quickOn.roomMode,
-                label = { it.label },
-                onSelect = { onQuickOn(quickOn.copy(mode = it.wire)) },
-                color = { modeColor(it) },
-            )
-            Spacer(Modifier.height(16.dp))
+            SheetLabel("One tap turns it on at")
+            Spacer(Modifier.height(8.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
