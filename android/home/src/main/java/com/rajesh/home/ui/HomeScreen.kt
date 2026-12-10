@@ -300,12 +300,7 @@ fun HomeScreen(
                 }
             }
 
-            current.pollen?.takeIf { it.types.isNotEmpty() }?.let { pollen ->
-                fullWidth("outdoors") { SectionTitle("Outdoors") }
-                fullWidth("pollen") { PollenTile(pollen) }
-            }
-
-            // At the bottom: the nightlight, when a scene uses one.
+            // After the rooms: the nightlight, when a scene uses one.
             if (current.scenes.any { it.nightlight }) {
                 fullWidth("nightlight") {
                     NightlightTile(nightlight) {
@@ -320,6 +315,12 @@ fun HomeScreen(
             // Below the nightlight: smart plugs, such as a lamp.
             items(current.plugs, key = { "plug-${it.id}" }, span = { GridItemSpan(maxLineSpan) }) { plug ->
                 PlugTile(plug, busy = plugBusy == plug.id) { openPlug = plug.id }
+            }
+
+            // Last, below every control: outdoor information.
+            current.pollen?.takeIf { it.types.isNotEmpty() }?.let { pollen ->
+                fullWidth("outdoors") { SectionTitle("Outdoors") }
+                fullWidth("pollen") { PollenTile(pollen) }
             }
         }
 
