@@ -1029,6 +1029,48 @@ struct FileConfig {
     mitsubishi: MitsubishiConfig,
     thresholds: ThresholdsConfig,
     telemetry: TelemetryConfig,
+    pollen_airquality_weather: Option<GoogleMapsConfig>,
+}
+
+/// One Google Maps Platform key, and the house's location, shared by the
+/// Pollen, Air Quality and Weather APIs.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct GoogleMapsConfig {
+    api_key: Option<String>,
+    /// `"latitude, longitude"`, as Google Maps copies it.
+    lat_long: Option<String>,
+}
+
+impl GoogleMapsConfig {
+    /// Fills in pollen settings that `home.pollen` leaves unset.
+    fn fill_pollen(self, pollen: &mut HomePollenConfig) -> Result<()> {
+        if !pollen.enabled() {
+            pollen.api_key = self.api_key;
+        }
+        if pollen.latitude == 0.0
+            && pollen.longitude == 0.0
+            && let Some(lat_long) = self.lat_long.as_deref()
+        {
+            (pollen.latitude, pollen.longitude) = parse_lat_long(lat_long)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_lat_long(value: &str) -> Result<(f64, f64)> {
+    let invalid = || {
+        anyhow::anyhow!(
+            "pollen_airquality_weather.lat_long {value:?} is not \"latitude, longitude\""
+        )
+    };
+    let (latitude, longitude) = value.split_once(',').ok_or_else(invalid)?;
+    let latitude: f64 = latitude.trim().parse().map_err(|_| invalid())?;
+    let longitude: f64 = longitude.trim().parse().map_err(|_| invalid())?;
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return Err(invalid());
+    }
+    Ok((latitude, longitude))
 }
 
 impl AppConfig {
@@ -1054,6 +1096,10 @@ impl AppConfig {
         mut file_config: FileConfig,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        if let Some(google) = file_config.pollen_airquality_weather.take() {
+            google.fill_pollen(&mut file_config.home.pollen)?;
+        }
+
         let root = env_lookup("OFFICE_AUTOMATE_ROOT")
             .map(PathBuf::from)
             .unwrap_or(env::current_dir().context("failed to determine current directory")?);
@@ -1514,6 +1560,55 @@ fn expand_home_relative_path(path: PathBuf, home_dir: Option<&Path>) -> PathBuf 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_google_block_fills_in_pollen() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_path = temp_dir.path().join("config.yaml");
+        fs::write(
+            &config_path,
+            "pollen_airquality_weather:\n  api_key: \"shared-key\"\n  lat_long: '51.5, -0.1'\n",
+        )
+        .expect("write config");
+        let config = AppConfig::load_with_env(&config_path, |key| match key {
+            "OFFICE_AUTOMATE_ROOT" => Some(temp_dir.path().display().to_string()),
+            _ => None,
+        })
+        .expect("config");
+        assert!(config.home.pollen.enabled());
+        assert_eq!(config.home.pollen.api_key.as_deref(), Some("shared-key"));
+        assert_eq!(config.home.pollen.latitude, 51.5);
+        assert_eq!(config.home.pollen.longitude, -0.1);
+    }
+
+    #[test]
+    fn home_pollen_wins_over_the_shared_google_block() {
+        let mut pollen = HomePollenConfig {
+            api_key: Some("own-key".to_string()),
+            latitude: 1.0,
+            longitude: 2.0,
+            ..HomePollenConfig::default()
+        };
+        GoogleMapsConfig {
+            api_key: Some("shared-key".to_string()),
+            lat_long: Some("51.5, -0.1".to_string()),
+        }
+        .fill_pollen(&mut pollen)
+        .expect("fill");
+        assert_eq!(pollen.api_key.as_deref(), Some("own-key"));
+        assert_eq!((pollen.latitude, pollen.longitude), (1.0, 2.0));
+    }
+
+    #[test]
+    fn rejects_a_malformed_lat_long() {
+        for value in ["51.5", "north, west", "151.5, -0.1", "51.5, -200.1"] {
+            assert!(parse_lat_long(value).is_err(), "{value}");
+        }
+        assert_eq!(
+            parse_lat_long(" 51.5 ,-0.1 ").expect("parse"),
+            (51.5, -0.1)
+        );
+    }
+
     use super::*;
 
     #[test]

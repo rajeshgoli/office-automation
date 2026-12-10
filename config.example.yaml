@@ -191,3 +191,10 @@ telemetry:
 #   sign_key_pem: |
 #     -----BEGIN RSA PRIVATE KEY-----
 #     ...
+
+# One Google Maps Platform key for the Pollen, Air Quality and Weather APIs,
+# and the house's location. Turns on the Home app's pollen card unless
+# home.pollen sets its own key.
+# pollen_airquality_weather:
+#   api_key: "..."
+#   lat_long: '0.0, 0.0'           # "latitude, longitude", as Google Maps copies it
