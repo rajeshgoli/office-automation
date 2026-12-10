@@ -308,26 +308,33 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Adds [routine], or replaces the one with its id. */
     fun saveRoutine(routine: HouseRoutine, onDone: () -> Unit = {}) {
-        val current = _snapshot.value?.routines ?: return
-        val next = if (routine.id.isNotEmpty() && current.any { it.id == routine.id }) {
-            current.map { if (it.id == routine.id) routine else it }
-        } else {
-            current + routine
+        changeRoutines(onDone) { current ->
+            if (routine.id.isNotEmpty() && current.any { it.id == routine.id }) {
+                current.map { if (it.id == routine.id) routine else it }
+            } else {
+                current + routine
+            }
         }
-        saveRoutines(next, onDone)
     }
 
     fun deleteRoutine(id: String, onDone: () -> Unit = {}) {
-        val current = _snapshot.value?.routines ?: return
-        saveRoutines(current.filterNot { it.id == id }, onDone)
+        changeRoutines(onDone) { current -> current.filterNot { it.id == id } }
     }
 
-    private fun saveRoutines(routines: List<HouseRoutine>, onDone: () -> Unit) {
+    /**
+     * Applies [change] to the server's latest routines, read just before
+     * saving, so another phone's recent edits are kept.
+     */
+    private fun changeRoutines(onDone: () -> Unit, change: (List<HouseRoutine>) -> List<HouseRoutine>) {
         if (_routineBusy.value) return
         _routineBusy.value = true
         _routineError.value = null
         viewModelScope.launch {
-            runCatching { house.saveRoutines(routines) }
+            runCatching {
+                val latest = house.snapshot()
+                _snapshot.value = latest
+                house.saveRoutines(change(latest.routines))
+            }
                 .onSuccess { saved ->
                     _snapshot.update { it?.copy(routines = saved) }
                     onDone()

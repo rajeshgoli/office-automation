@@ -1098,6 +1098,19 @@ impl HomeState {
             });
         }
         let serials: HashSet<String> = inner.zones.iter().map(|zone| zone.serial.clone()).collect();
+        // One unusable schedule must not stop the others.
+        let routines: Vec<HomeRoutine> = routines
+            .into_iter()
+            .filter(
+                |routine| match checked_routines(vec![routine.clone()], &serials, 0.0) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        tracing::warn!("home.schedules: skipped one: {error:#}");
+                        false
+                    }
+                },
+            )
+            .collect();
         match checked_routines(routines, &serials, unix_now()) {
             Ok(routines) => {
                 let mut next = inner.settings.clone();
@@ -3195,6 +3208,20 @@ mod tests {
                 },
             ],
         }];
+        // Unusable schedules are skipped one by one, not all together.
+        let attic_only = crate::config::HomeScheduleConfig {
+            at: "07:00".into(),
+            rooms: vec![HomeSceneRoomConfig {
+                name: "Attic".into(),
+                mode: "off".into(),
+                target_temp_f: None,
+            }],
+        };
+        let bad_time = crate::config::HomeScheduleConfig {
+            at: "7am".into(),
+            ..config.schedules[0].clone()
+        };
+        config.schedules.extend([attic_only, bad_time]);
         home.config = Arc::new(config);
         home.seed_routines(&mut home.write());
         let routines = home.snapshot().routines;

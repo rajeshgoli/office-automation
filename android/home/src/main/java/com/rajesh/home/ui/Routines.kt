@@ -32,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -183,9 +184,9 @@ private fun RoutineEditor(
     BackHandler(onBack = onCancel)
     val context = LocalContext.current
     var at by rememberSaveable { mutableStateOf(routine?.at ?: "07:00") }
-    // Each room's step and set temperature, by serial.
+    // Each room's step and set temperature, by serial; kept across rotation.
     val initial = remember(routine) { routine?.rooms.orEmpty().associateBy { it.serial } }
-    var steps by remember(routine) {
+    var steps by rememberSaveable(routine?.id, stateSaver = stepsSaver) {
         mutableStateOf(
             zones.associate { zone ->
                 zone.serial to when (initial[zone.serial]?.on) {
@@ -196,7 +197,7 @@ private fun RoutineEditor(
             },
         )
     }
-    var temps by remember(routine) {
+    var temps by rememberSaveable(routine?.id, stateSaver = tempsSaver) {
         mutableStateOf(
             zones.associate { zone ->
                 zone.serial to (initial[zone.serial]?.targetTempF ?: zone.settings.targetTempF)
@@ -340,6 +341,26 @@ private fun RoutineEditor(
         }
     }
 }
+
+private val stepsSaver = Saver<Map<String, RoomStep>, ArrayList<String>>(
+    save = { steps -> ArrayList(steps.map { (serial, step) -> "$serial=${step.name}" }) },
+    restore = { saved ->
+        saved.mapNotNull { entry ->
+            val (serial, step) = entry.split("=", limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+            RoomStep.entries.firstOrNull { it.name == step }?.let { serial to it }
+        }.toMap()
+    },
+)
+
+private val tempsSaver = Saver<Map<String, Int>, ArrayList<String>>(
+    save = { temps -> ArrayList(temps.map { (serial, temp) -> "$serial=$temp" }) },
+    restore = { saved ->
+        saved.mapNotNull { entry ->
+            val (serial, temp) = entry.split("=", limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+            temp.toIntOrNull()?.let { serial to it }
+        }.toMap()
+    },
+)
 
 private fun parseClock(at: String): LocalTime? =
     runCatching { LocalTime.parse(at, DateTimeFormatter.ofPattern("H:mm")) }.getOrNull()
