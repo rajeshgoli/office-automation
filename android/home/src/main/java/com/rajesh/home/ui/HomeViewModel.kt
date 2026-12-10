@@ -180,10 +180,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             pending + (zone.serial to (pending[zone.serial] ?: PendingRoom()).copy(targetTempF = next))
         }
         targetJobs.remove(zone.serial)?.cancel()
+        // A room changed in Kumo shows the unit's own state: a new set
+        // temperature takes it over in that state, not in its saved one.
+        val takeOverMode = if (zone.pausedByKumo) {
+            _pending.value[zone.serial]?.mode ?: zone.effectiveMode
+        } else {
+            null
+        }
         targetJobs[zone.serial] = viewModelScope.launch {
             delay(TARGET_DEBOUNCE_MS)
             targetJobs.remove(zone.serial)
-            sendRoom(zone, targetTempF = next)
+            sendRoom(zone, mode = takeOverMode, targetTempF = next)
         }
     }
 

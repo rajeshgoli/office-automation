@@ -43,8 +43,8 @@ android {
         applicationId = "com.rajesh.home"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.15"
+        versionCode = 17
+        versionName = "1.16"
         buildConfigField("String", "APK_HASH", "\"$homeBuildHash\"")
     }
 
