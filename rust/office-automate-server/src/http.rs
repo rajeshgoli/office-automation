@@ -450,6 +450,7 @@ fn router_from_state(state: AppState) -> Router {
         .route("/house/hearts", post(house_hearts))
         .route("/house/plugs/{id}", post(house_plug))
         .route("/house/routines", post(house_routines))
+        .route("/house/routines/pause", post(house_routines_pause))
         .route("/house/zones/{serial}/history", get(house_zone_history))
         .route("/history", get(history))
         .route("/history/sessions", get(history_sessions))
@@ -2356,6 +2357,32 @@ async fn house_routines(
     let home = state.home.clone();
     match tokio::task::spawn_blocking(move || home.save_routines(payload.routines)).await {
         Ok(Ok(routines)) => Json(json!({"ok": true, "routines": routines})).into_response(),
+        Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseRoutinesPausePayload {
+    paused: bool,
+    /// Local `YYYY-MM-DD`: the pause ends at the start of that day.
+    #[serde(default)]
+    until: Option<String>,
+}
+
+/// Pauses every routine (until a date, or until resumed), or resumes them.
+async fn house_routines_pause(
+    State(state): State<AppState>,
+    Json(payload): Json<HouseRoutinesPausePayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || home.pause_routines(payload.paused, payload.until))
+        .await
+    {
+        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
         Ok(Err(error)) => house_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
         Err(error) => house_error(StatusCode::INTERNAL_SERVER_ERROR, error),
     }

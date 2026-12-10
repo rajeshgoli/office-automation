@@ -1,5 +1,6 @@
 package com.rajesh.home.ui
 
+import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
@@ -28,6 +29,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,9 +51,12 @@ import com.rajesh.home.data.HouseRoutine
 import com.rajesh.home.data.HouseRoutineRoom
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.TempUnit
+import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import java.util.Locale
 
 /** What a routine does to one room: leave it, turn it off, or turn it on. */
 private enum class RoomStep(val label: String) { Skip("—"), Off("Off"), On("On") }
@@ -67,8 +72,14 @@ fun RoutinesScreen(onBack: () -> Unit, viewModel: HomeViewModel = viewModel()) {
     // null: the list; "": a new routine; else the id being edited.
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
 
+    // Keeps the list current, and loads it when the app comes back here
+    // after Android closed it.
+    LaunchedEffect(Unit) { viewModel.pollWhileVisible() }
+
     val zones = snapshot?.zones.orEmpty()
     val routines = snapshot?.routines.orEmpty()
+    val paused = snapshot?.routinesPaused == true
+    val pausedUntil = snapshot?.routinesPausedUntil
     fun nameOf(serial: String) =
         roomNames[serial] ?: zones.firstOrNull { it.serial == serial }?.name ?: "Unknown room"
 
@@ -119,6 +130,83 @@ fun RoutinesScreen(onBack: () -> Unit, viewModel: HomeViewModel = viewModel()) {
             Notice(it, HomeColors.Alert) { viewModel.clearRoutineError() }
         }
 
+        val context = LocalContext.current
+        fun pickResumeDate() {
+            val tomorrow = LocalDate.now().plusDays(1)
+            val start = pausedUntil?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: LocalDate.now().plusDays(7)
+            DatePickerDialog(
+                context,
+                { _, year, month, day ->
+                    val date = LocalDate.of(year, month + 1, day)
+                    viewModel.pauseRoutines(true, date.format(DateTimeFormatter.ISO_LOCAL_DATE))
+                },
+                start.year,
+                start.monthValue - 1,
+                start.dayOfMonth,
+            ).apply {
+                datePicker.minDate = tomorrow.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.show()
+        }
+
+        GroupTitle("Pause")
+        Group {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Pause all routines", fontSize = 17.sp, color = HomeColors.Label)
+                    Text(
+                        when {
+                            !paused -> "For a vacation or a change of plans"
+                            pausedUntil != null -> "Until ${dateLabel(pausedUntil)}"
+                            else -> "Until you turn them back on"
+                        },
+                        fontSize = 14.sp,
+                        color = if (paused) HomeColors.Heat else HomeColors.Secondary,
+                    )
+                }
+                Switch(
+                    checked = paused,
+                    enabled = !busy && snapshot != null,
+                    onCheckedChange = { on -> viewModel.pauseRoutines(on) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = HomeColors.Heat,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = HomeColors.TileRaised,
+                        uncheckedBorderColor = Color.Transparent,
+                    ),
+                )
+            }
+            if (paused) {
+                RowDivider()
+                SettingsRow(
+                    title = if (pausedUntil != null) "Start again on ${dateLabel(pausedUntil)}" else "Start again on a date…",
+                    titleColor = HomeColors.Cool,
+                    onClick = ::pickResumeDate,
+                )
+                if (pausedUntil != null) {
+                    RowDivider()
+                    SettingsRow(
+                        title = "No end date",
+                        titleColor = HomeColors.Cool,
+                        onClick = { viewModel.pauseRoutines(true) },
+                    )
+                }
+            }
+        }
+        GroupFooter(
+            if (paused) {
+                "Rooms stay as they are while routines are paused." +
+                    (pausedUntil?.let { " Routines run again from the start of ${dateLabel(it)}." } ?: "")
+            } else {
+                "Pausing keeps every routine; nothing runs until they start again."
+            },
+        )
+
         GroupTitle("Every day")
         Group {
             routines.forEachIndexed { index, routine ->
@@ -135,7 +223,7 @@ fun RoutinesScreen(onBack: () -> Unit, viewModel: HomeViewModel = viewModel()) {
                             clockLabel(routine.at),
                             fontSize = 22.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (routine.enabled) HomeColors.Label else HomeColors.Secondary,
+                            color = if (routine.enabled && !paused) HomeColors.Label else HomeColors.Secondary,
                         )
                         Text(
                             routineSummary(routine, ::nameOf, unit),
@@ -263,7 +351,7 @@ private fun RoutineEditor(
                         val time = parseClock(at) ?: LocalTime.of(7, 0)
                         TimePickerDialog(
                             context,
-                            { _, hour, minute -> at = "%02d:%02d".format(hour, minute) },
+                            { _, hour, minute -> at = "%02d:%02d".format(Locale.ROOT, hour, minute) },
                             time.hour,
                             time.minute,
                             DateFormat.is24HourFormat(context),
@@ -361,6 +449,12 @@ private val tempsSaver = Saver<Map<String, Int>, ArrayList<String>>(
         }.toMap()
     },
 )
+
+/** `2026-12-20` as this phone shows dates, e.g. Sun, Dec 20. */
+internal fun dateLabel(date: String): String =
+    runCatching {
+        LocalDate.parse(date).format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()))
+    }.getOrDefault(date)
 
 private fun parseClock(at: String): LocalTime? =
     runCatching { LocalTime.parse(at, DateTimeFormatter.ofPattern("H:mm")) }.getOrNull()
