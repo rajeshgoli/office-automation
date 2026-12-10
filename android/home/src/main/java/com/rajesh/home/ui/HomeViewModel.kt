@@ -5,6 +5,17 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rajesh.home.BuildConfig
+import com.rajesh.home.background.HomeSync
+import com.rajesh.home.data.HouseScene
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import com.rajesh.home.data.NightlightState
+import com.rajesh.home.data.HatchRest
+import com.rajesh.home.data.NotANightlightException
+import com.rajesh.home.data.NightlightNotFoundException
+import com.rajesh.home.data.NearbyDevice
+import com.rajesh.home.data.NotifyCategory
+import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
@@ -77,6 +88,41 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
+    /** Notification categories this phone has turned off. */
+    val notifyOff: StateFlow<Set<NotifyCategory>> =
+        prefs.notifyOff.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    /** The scene running now, by id. */
+    private val _sceneBusy = MutableStateFlow<String?>(null)
+    val sceneBusy: StateFlow<String?> = _sceneBusy
+    /** The plug a command is on its way to. */
+    private val _plugBusy = MutableStateFlow<String?>(null)
+    val plugBusy: StateFlow<String?> = _plugBusy
+
+    /** What the last scene did, in a sentence, until shown. */
+    private val _sceneResult = MutableStateFlow<String?>(null)
+    val sceneResult: StateFlow<String?> = _sceneResult
+
+    /** Goes up by one each time hearts should rain on this screen. */
+    private val _heartsRain = MutableStateFlow(0)
+    val heartsRain: StateFlow<Int> = _heartsRain
+    private var heartsRainPlayed = 0
+
+    /**
+     * Whether shower [trigger] should play now. The counter outlives the
+     * screen, so without this, coming back from Settings or a rotation would
+     * replay the last shower.
+     */
+    fun claimHeartsRain(trigger: Int): Boolean {
+        if (trigger <= heartsRainPlayed) return false
+        heartsRainPlayed = trigger
+        return true
+    }
+
+    /** The last 24 hours of rooms whose sheet was opened, by zone serial. */
+    private val _history = MutableStateFlow<Map<String, ZoneHistory>>(emptyMap())
+    val history: StateFlow<Map<String, ZoneHistory>> = _history
+
     init {
         updateController.refresh()
     }
@@ -95,6 +141,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 _snapshot.value = it
                 _loadError.value = null
                 _notEnrolled.value = false
+                runCatching { HomeSync.handle(getApplication(), it, inApp = true) }
+                    .onFailure { e -> Log.w(TAG, "Widget and notification update failed", e) }
+                if (prefs.takeHeartsToShow(it.hearts, System.currentTimeMillis() / 1000.0)) {
+                    _heartsRain.update { count -> count + 1 }
+                }
             }
             .onFailure { e ->
                 Log.w(TAG, "House refresh failed", e)
@@ -154,6 +205,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         sendRoom(zone, mode = preset.roomMode, targetTempF = preset.targetTempF)
     }
 
+    /**
+     * Runs exactly the rooms in [serials]: off rooms in it turn on to their
+     * one-tap setting, on rooms outside it turn off, the rest are left alone.
+     */
+    fun selectArea(serials: Collection<String>) {
+        val zones = _snapshot.value?.zones ?: return
+        zones.forEach { zone ->
+            val on = (_pending.value[zone.serial]?.mode ?: zone.settings.roomMode) != RoomMode.Off
+            if (on != (zone.serial in serials)) toggleRoom(zone)
+        }
+    }
+
     fun setUnit(unit: TempUnit) {
         viewModelScope.launch { prefs.setUnit(unit) }
     }
@@ -208,6 +271,148 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setPlug(id: String, on: Boolean) {
+        if (_plugBusy.value != null) return
+        _plugBusy.value = id
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.setPlug(id, on) }
+                .onSuccess {
+                    _snapshot.update { current ->
+                        current?.copy(plugs = current.plugs.map { if (it.id == id) it.copy(on = on) else it })
+                    }
+                }
+                .onFailure { e -> _commandError.value = "Couldn't turn it ${if (on) "on" else "off"}: ${e.message}" }
+            _plugBusy.value = null
+        }
+    }
+
+    // --- Nightlight (a Bluetooth Hatch Rest this phone drives directly) ---
+
+    /** Set by the screen once Bluetooth permission is granted; Goodnight skips the light without it. */
+    var nightlightAllowed = false
+
+    private val hatch = HatchRest(application, viewModelScope)
+    private val _nightlight = MutableStateFlow(NightlightUi())
+    val nightlight: StateFlow<NightlightUi> = _nightlight
+    val nightlightGoodnight: StateFlow<NightlightState> =
+        prefs.nightlightGoodnight.stateIn(viewModelScope, SharingStarted.Eagerly, NightlightState.GOODNIGHT)
+    private var nightlightJob: Job? = null
+
+    /** Reads the light, e.g. when its sheet opens. */
+    fun refreshNightlight() {
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch { runNightlight { hatch.read(prefs.nightlightAddress.first()) } }
+    }
+
+    /** Shows [state] at once and sends it after a short pause, so a dragged slider sends once. */
+    fun setNightlight(state: NightlightState) {
+        _nightlight.update { it.copy(state = state) }
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch {
+            delay(NIGHTLIGHT_DEBOUNCE_MS)
+            runNightlight { hatch.apply(prefs.nightlightAddress.first(), state) }
+        }
+    }
+
+    /** The device the user picked from the nearby list. */
+    fun chooseNightlight(address: String) {
+        nightlightJob?.cancel()
+        nightlightJob = viewModelScope.launch {
+            prefs.setNightlightAddress(address)
+            _nightlight.update { it.copy(choices = emptyList()) }
+            runNightlight { hatch.read(address) }
+        }
+    }
+
+    fun saveNightlightForGoodnight(state: NightlightState) {
+        viewModelScope.launch { prefs.setNightlightGoodnight(state) }
+    }
+
+    private suspend fun runNightlight(action: suspend () -> Pair<String, NightlightState>) {
+        _nightlight.update { it.copy(busy = true, error = null) }
+        try {
+            val (address, state) = action()
+            prefs.setNightlightAddress(address)
+            _nightlight.update { NightlightUi(state = state, reached = true) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Nightlight failed", e)
+            // A remembered device that's gone or wrong is forgotten, so the
+            // next try looks again.
+            if (e is NightlightNotFoundException || e is NotANightlightException) prefs.clearNightlightAddress()
+            _nightlight.update {
+                it.copy(
+                    busy = false,
+                    error = e.message ?: "The nightlight didn't answer",
+                    choices = (e as? NightlightNotFoundException)?.nearby.orEmpty(),
+                )
+            }
+        }
+    }
+
+    override fun onCleared() {
+        hatch.close()
+    }
+
+    fun runScene(scene: HouseScene) {
+        if (_sceneBusy.value != null) return
+        _sceneBusy.value = scene.id
+        _commandError.value = null
+        if (scene.nightlight && nightlightAllowed) {
+            nightlightJob?.cancel()
+            nightlightJob = viewModelScope.launch {
+                val goodnight = prefs.nightlightGoodnight.first()
+                runNightlight { hatch.apply(prefs.nightlightAddress.first(), goodnight) }
+            }
+        }
+        viewModelScope.launch {
+            runCatching { house.runScene(scene.id) }
+                .onSuccess { outcome ->
+                    val done = buildList {
+                        if (outcome.doorLocked) add("door locked")
+                        if (outcome.roomsSet.isNotEmpty()) {
+                            add(if (outcome.roomsSet.size == 1) "1 room set" else "${outcome.roomsSet.size} rooms set")
+                        }
+                    }
+                    _sceneResult.value = when {
+                        outcome.errors.isEmpty() -> "${scene.name}: ${done.joinToString(", ").ifEmpty { "done" }}"
+                        else -> "${scene.name}: ${outcome.errors.joinToString("; ")}"
+                    }
+                }
+                .onFailure { e -> _commandError.value = "Couldn't run ${scene.name}: ${e.message}" }
+            _sceneBusy.value = null
+            refresh()
+        }
+    }
+
+    fun clearSceneResult() {
+        _sceneResult.value = null
+    }
+
+    /** Hearts for everyone else's phone, and a shower here to show they went. */
+    fun sendHearts() {
+        _heartsRain.update { it + 1 }
+        viewModelScope.launch {
+            runCatching { house.sendHearts() }
+                .onSuccess { prefs.recordHeartsSent(it) }
+                .onFailure { e -> Log.w(TAG, "Hearts didn't send", e) }
+        }
+    }
+
+    fun loadHistory(serial: String) {
+        viewModelScope.launch {
+            runCatching { house.history(serial) }
+                .onSuccess { history -> _history.update { it + (serial to history) } }
+                .onFailure { e -> Log.w(TAG, "History for $serial failed", e) }
+        }
+    }
+
+    fun setNotify(category: NotifyCategory, on: Boolean) {
+        viewModelScope.launch { prefs.setNotify(category, on) }
+    }
+
     fun dismissCommandError() {
         _commandError.value = null
     }
@@ -223,5 +428,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val APP_SLUG = "home"
         const val POLL_MS = 10_000L
         const val TARGET_DEBOUNCE_MS = 700L
+        const val NIGHTLIGHT_DEBOUNCE_MS = 400L
     }
 }
+
+/** The nightlight as the screen shows it. */
+data class NightlightUi(
+    val state: NightlightState? = null,
+    /** Reached the light at least once since the screen opened. */
+    val reached: Boolean = false,
+    val busy: Boolean = false,
+    val error: String? = null,
+    /** Devices seen when none looked like the nightlight, for the user to pick. */
+    val choices: List<NearbyDevice> = emptyList(),
+)

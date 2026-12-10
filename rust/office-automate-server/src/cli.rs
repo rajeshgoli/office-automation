@@ -7,7 +7,7 @@ use crate::{
     artifacts::{ARTIFACT_MAX_SIZE_BYTES, ArtifactStore, ArtifactUploadPolicy},
     blinds,
     config::AppConfig,
-    db, device, edge, erv, http, hvac, migration, presence, telemetry,
+    db, device, edge, erv, http, hubspace, hvac, migration, presence, telemetry,
     validation::{
         self, CutoverValidationOptions, MqttCutoverStrategy, MqttRollbackState,
         RestoreVerification, RollbackValidationOptions, SecurityValidationOptions,
@@ -177,6 +177,8 @@ pub enum SmokeTarget {
     BlindsClose,
     /// Trigger the configured open-blinds Smart Life scene.
     BlindsOpen,
+    /// List the devices on the HubSpace account (read-only).
+    Hubspace,
 }
 
 #[derive(Debug, Subcommand, Clone, Copy, PartialEq, Eq)]
@@ -704,6 +706,29 @@ async fn run_smoke(config: &AppConfig, target: Option<SmokeTarget>) -> Result<()
                 blinds::set_blinds(config, blinds::BlindsCommand::Open).await?;
                 println!("Blinds open scene trigger OK");
             }
+            SmokeTarget::Hubspace => {
+                let client = hubspace::HubspaceClient::new(&config.home.hubspace)?;
+                let devices = client.devices().await?;
+                println!("HubSpace devices OK: {}", devices.len());
+                for device in hubspace::summarize_devices(&devices) {
+                    println!(
+                        "  {} | class={} | power={}",
+                        device.name,
+                        device.device_class,
+                        device.power.as_deref().unwrap_or("-")
+                    );
+                }
+                for plug in hubspace::select_plugs(&devices, &config.home.hubspace) {
+                    println!(
+                        "  plug shown: {} on={:?} available={} switches={}/{}",
+                        plug.name,
+                        plug.on,
+                        plug.available,
+                        plug.function_class,
+                        plug.function_instance.as_deref().unwrap_or("-")
+                    );
+                }
+            }
         }
     }
 
@@ -717,6 +742,7 @@ fn smoke_targets(target: Option<SmokeTarget>) -> &'static [SmokeTarget] {
         Some(SmokeTarget::Presence) => &[SmokeTarget::Presence],
         Some(SmokeTarget::BlindsClose) => &[SmokeTarget::BlindsClose],
         Some(SmokeTarget::BlindsOpen) => &[SmokeTarget::BlindsOpen],
+        Some(SmokeTarget::Hubspace) => &[SmokeTarget::Hubspace],
         None => &[SmokeTarget::Erv, SmokeTarget::Hvac, SmokeTarget::Presence],
     }
 }

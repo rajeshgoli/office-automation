@@ -17,7 +17,115 @@ data class HouseSnapshot(
     @SerialName("max_target_temp_f") val maxTargetTempF: Int = 85,
     /** Absent when no front door lock is configured. */
     val lock: HouseLock? = null,
+    /** One-tap scenes such as Goodnight. */
+    val scenes: List<HouseScene> = emptyList(),
+    /** Rooms turned on or off together, such as Bedrooms. */
+    val groups: List<HouseGroup> = emptyList(),
+    /** "heat" or "cool": one outdoor unit serves every room, so they all go one way. */
+    val direction: String? = null,
+    /** The group (or "off") suggested for this time of day; absent when none is. */
+    @SerialName("suggested_group") val suggestedGroup: String? = null,
+    /** Conditions worth a notification; a phone notifies once per id. */
+    val alerts: List<HouseAlert> = emptyList(),
+    /** Today's outdoor pollen; absent without a pollen API key. */
+    val pollen: HousePollen? = null,
+    /** The last hearts someone sent. */
+    val hearts: HouseHearts? = null,
+    /** Smart plugs, such as a lamp; empty when none are configured. */
+    val plugs: List<HousePlug> = emptyList(),
 )
+
+@Serializable
+data class HousePlug(
+    val id: String,
+    val name: String,
+    /** Null until the cloud has reported it. */
+    val on: Boolean? = null,
+    val available: Boolean = true,
+)
+
+@Serializable
+data class HouseScene(
+    val id: String,
+    val name: String,
+    /** This phone turns its nightlight on too. */
+    val nightlight: Boolean = false,
+)
+
+@Serializable
+data class HouseGroup(
+    val id: String,
+    val name: String,
+    /** Its rooms, in the household's order. */
+    val serials: List<String> = emptyList(),
+)
+
+@Serializable
+data class HouseAlert(
+    val id: String,
+    /** door_unlocked, very_stale, dusty, battery_low, monitor_offline or pollen_high. */
+    val kind: String,
+    @SerialName("zone_serial") val zoneSerial: String? = null,
+    val title: String,
+    val body: String,
+    val since: Double = 0.0,
+)
+
+@Serializable
+data class PollenLevel(
+    val code: String,
+    val name: String,
+    /** Universal Pollen Index, 0 (none) to 5 (very high); absent out of season. */
+    val index: Int? = null,
+    val category: String? = null,
+    @SerialName("in_season") val inSeason: Boolean = false,
+)
+
+@Serializable
+data class HousePollen(
+    val date: String,
+    val types: List<PollenLevel> = emptyList(),
+    /** In season, worst first. */
+    val plants: List<PollenLevel> = emptyList(),
+    @SerialName("updated_at") val updatedAt: Double = 0.0,
+)
+
+@Serializable
+data class HouseHearts(
+    /** Unix milliseconds it was sent. */
+    val id: Long,
+    @SerialName("sent_at") val sentAt: Double,
+)
+
+@Serializable
+data class SceneOutcome(
+    @SerialName("rooms_set") val roomsSet: List<String> = emptyList(),
+    @SerialName("door_locked") val doorLocked: Boolean = false,
+    val errors: List<String> = emptyList(),
+)
+
+/** `GET /house/zones/{serial}/history`. */
+@Serializable
+data class ZoneHistory(
+    val serial: String,
+    val hours: Int = 24,
+    /** Ten-minute averages, oldest first; empty without an air monitor. */
+    val points: List<HistoryPoint> = emptyList(),
+    val actions: List<HistoryAction> = emptyList(),
+    @SerialName("target_temp_f") val targetTempF: Int = 68,
+    val mode: String = "off",
+)
+
+@Serializable
+data class HistoryPoint(
+    val at: Double,
+    @SerialName("temp_c") val tempC: Double? = null,
+    val humidity: Double? = null,
+    @SerialName("co2_ppm") val co2Ppm: Double? = null,
+)
+
+@Serializable
+data class HistoryAction(val at: Double, val action: String)
 
 @Serializable
 data class HouseSensorReading(
@@ -26,6 +134,7 @@ data class HouseSensorReading(
     @SerialName("co2_ppm") val co2Ppm: Int? = null,
     val pm25: Int? = null,
     val pm10: Int? = null,
+    val battery: Int? = null,
     @SerialName("received_at") val receivedAt: Double = 0.0,
 )
 
@@ -40,8 +149,8 @@ data class HouseSensor(
 /** What a room is set to. */
 enum class RoomMode(val wire: String, val label: String) {
     Off("off", "Off"),
-    /** Heats or cools, whichever the room needs. */
-    Auto("auto", "Auto"),
+    /** On: heats or cools with the rest of the house. */
+    Auto("auto", "On"),
     Heat("heat", "Heat"),
     Cool("cool", "Cool");
 

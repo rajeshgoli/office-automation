@@ -4,6 +4,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
@@ -60,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import com.rajesh.home.data.HouseLock
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
+import com.rajesh.home.data.ZoneHistory
 
 private val TileShape = RoundedCornerShape(22.dp)
 
@@ -303,9 +306,7 @@ private fun PillAction(label: String, background: Color, color: Color, onClick: 
 private fun activityIcon(zone: HouseZone, mode: RoomMode): ImageVector = when {
     zone.activity == "heating" -> Icons.Rounded.LocalFireDepartment
     zone.activity == "cooling" -> Icons.Rounded.AcUnit
-    mode == RoomMode.Heat -> Icons.Rounded.LocalFireDepartment
-    mode == RoomMode.Cool -> Icons.Rounded.AcUnit
-    mode == RoomMode.Auto -> Icons.Rounded.Thermostat
+    mode != RoomMode.Off -> Icons.Rounded.Thermostat
     else -> Icons.Rounded.PowerSettingsNew
 }
 
@@ -440,10 +441,13 @@ fun RoomSheet(
     bandHalfWidthF: Double,
     minTargetF: Int,
     maxTargetF: Int,
+    /** "heat" or "cool": which way the whole house runs. */
+    direction: String?,
     onMode: (RoomMode) -> Unit,
     onNudge: (Int) -> Unit,
     onResume: () -> Unit,
     onDismiss: () -> Unit,
+    history: ZoneHistory? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val hasMonitor = zone.settings.sensorMac != null
@@ -457,6 +461,7 @@ fun RoomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp),
@@ -475,7 +480,7 @@ fun RoomSheet(
             Text("in the room", fontSize = 14.sp, color = HomeColors.Secondary)
 
             Spacer(Modifier.height(28.dp))
-            ModeSelector(selected = mode, enabled = zone.connected, onSelect = onMode)
+            ModeSelector(selected = mode, direction = direction, enabled = zone.connected, onSelect = onMode)
 
             if (mode != RoomMode.Off) {
                 Spacer(Modifier.height(28.dp))
@@ -488,7 +493,12 @@ fun RoomSheet(
                         modifier = Modifier.width(140.dp),
                     ) {
                         Text("SET TO", fontSize = 12.sp, letterSpacing = 1.sp, color = HomeColors.Secondary)
-                        Text(setTemp(targetF, unit), fontSize = 48.sp, fontWeight = FontWeight.Medium, color = modeColor(mode))
+                        Text(
+                            setTemp(targetF, unit),
+                            fontSize = 48.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = directionColor(direction),
+                        )
                     }
                     RoundButton(Icons.Rounded.Add, "Warmer", enabled = targetF < maxTargetF, size = 56.dp) {
                         onNudge(1)
@@ -500,12 +510,11 @@ fun RoomSheet(
                 val target = setTemp(targetF, unit)
                 Text(
                     when {
-                        !hasMonitor && mode == RoomMode.Auto ->
-                            "The heat pump heats or cools to stay near $target"
-                        !hasMonitor -> "The heat pump holds $target on its own"
-                        mode == RoomMode.Auto -> "Heats below $low and cools above $high"
-                        mode == RoomMode.Heat -> "Heats when it drops to $low and rests at $high"
-                        else -> "Cools when it climbs to $high and rests at $low"
+                        !hasMonitor && direction == "cool" ->
+                            "The house is cooling. The heat pump cools this room to $target on its own."
+                        !hasMonitor -> "The house is heating. The heat pump keeps this room at $target on its own."
+                        direction == "cool" -> "The house is cooling. This room cools above $high and rests at $low."
+                        else -> "The house is heating. This room heats below $low and rests at $high."
                     },
                     fontSize = 13.sp,
                     color = HomeColors.Secondary,
@@ -559,6 +568,19 @@ fun RoomSheet(
                     }
                 }
             }
+
+            if (history != null && history.points.size >= 2) {
+                Spacer(Modifier.height(20.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(HomeColors.TileRaised)
+                        .padding(14.dp),
+                ) {
+                    HistoryChart(history, unit)
+                }
+            }
         }
     }
 }
@@ -575,12 +597,13 @@ private fun AirStat(icon: ImageVector, value: String, caption: String, tint: Col
 
 /** Off · Auto · Heat · Cool, as a segmented control. */
 @Composable
-private fun ModeSelector(selected: RoomMode, enabled: Boolean, onSelect: (RoomMode) -> Unit) {
+private fun ModeSelector(selected: RoomMode, direction: String?, enabled: Boolean, onSelect: (RoomMode) -> Unit) {
+    // Off or On: whether the room heats or cools is the house's direction.
     SegmentedControl(
-        options = RoomMode.entries,
-        selected = selected,
+        options = listOf(RoomMode.Off, RoomMode.Auto),
+        selected = if (selected == RoomMode.Off) RoomMode.Off else RoomMode.Auto,
         label = { it.label },
-        color = { if (it == RoomMode.Off) Color(0xFF636366) else modeColor(it) },
+        color = { if (it == RoomMode.Off) Color(0xFF636366) else directionColor(direction) },
         enabled = { enabled || it == RoomMode.Off },
         onSelect = onSelect,
     )

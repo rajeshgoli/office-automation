@@ -252,6 +252,10 @@ fn router_from_state(state: EdgeState) -> Router {
         .route("/house/zones/{serial}/{action}", post(forward_post))
         .route("/house/sensors/{mac}", post(forward_post))
         .route("/house/lock", post(forward_post))
+        .route("/house/scenes/{id}", post(forward_post))
+        .route("/house/hearts", post(forward_post))
+        .route("/house/plugs/{id}", post(forward_post))
+        .route("/house/zones/{serial}/history", get(forward_get))
         .route("/history", get(forward_get))
         .route("/history/sessions", get(forward_get))
         .route("/history/co2-ohlc", get(forward_get))
@@ -752,6 +756,7 @@ fn is_allowed_controller_route(method: &Method, path: &str) -> bool {
         | (&Method::GET, "/hvac/temperature-bands")
         | (&Method::GET, "/apk")
         | (&Method::GET, "/house") => true,
+        (&Method::GET, path) if is_house_history_route(path) => true,
         (&Method::GET, path) if path.starts_with("/apps/") => true,
         (&Method::POST, path) if is_house_control_route(path) => true,
         (&Method::POST, "/occupancy")
@@ -780,7 +785,22 @@ fn is_house_control_route(path: &str) -> bool {
             plain(serial) && matches!(*action, "mode" | "settings" | "resume")
         }
         ["", "house", "sensors", mac] => plain(mac),
-        ["", "house", "lock"] => true,
+        ["", "house", "lock"] | ["", "house", "hearts"] => true,
+        ["", "house", "scenes", id] | ["", "house", "plugs", id] => plain(id),
+        _ => false,
+    }
+}
+
+/// `/house/zones/{serial}/history`.
+fn is_house_history_route(path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "house", "zones", serial, "history"] => {
+            !serial.is_empty()
+                && serial.len() <= 64
+                && serial
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        }
         _ => false,
     }
 }
@@ -1343,6 +1363,18 @@ qingping:
             "/house/zones/SERIAL123/settings"
         ));
         assert!(is_allowed_controller_route(&Method::POST, "/house/lock"));
+        assert!(is_allowed_controller_route(
+            &Method::POST,
+            "/house/plugs/abc123"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::POST,
+            "/house/plugs/../x"
+        ));
+        assert!(!is_allowed_controller_route(
+            &Method::GET,
+            "/house/plugs/abc123"
+        ));
         assert!(is_control_route(&Method::POST, "/house/lock"));
         assert!(!is_allowed_controller_route(&Method::GET, "/house/lock"));
         assert!(!is_allowed_controller_route(

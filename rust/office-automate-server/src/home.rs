@@ -12,26 +12,29 @@
 //! `home.manual_hold_minutes` before automation touches it again.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
-use chrono::Local;
+use chrono::{Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 
 use crate::{
     config::{AppConfig, HomeConfig, MitsubishiConfig},
-    db::{self, HomeActionRow, HomeSensorRow},
+    db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
+    home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
+    hubspace::{HubspaceClient, Plug},
     hvac::{
         HvacControlMode, HvacModeCommand, parse_kumo_adapter_status, read_kumo_site_zones,
         send_kumo_zone_command,
     },
     philips::{LockStatus, PhilipsClient},
+    pollen::{self, PollenToday},
     qingping::{QingpingReading, normalize_device_mac, payload_battery, payload_sample_timestamp},
 };
 
@@ -47,10 +50,75 @@ const DEFAULT_TARGET_TEMP_F: i64 = 68;
 /// A room set to heat starts this far below its set temperature and stops
 /// this far above it (the other way round for cool).
 const BAND_HALF_WIDTH_F: f64 = 1.5;
-/// Half the gap between the heat and cool setpoints when a room without a
-/// monitor runs the unit's own auto mode: 1 C either side of the set
-/// temperature, so the unit has a 2 C deadband to rest in.
-const THERMOSTAT_AUTO_HALF_GAP_C: f64 = 1.0;
+/// Below this the house reads as cold.
+const COLD_F: f64 = 68.0;
+/// Above this the house reads as hot.
+const HOT_F: f64 = 82.0;
+/// Between seasons the house heats below this average and cools above it,
+/// switching only once the average is this far past it.
+const DIRECTION_SWITCH_MARGIN_F: f64 = 2.0;
+
+/// One outdoor unit serves every room, so the whole house either heats or
+/// cools; no two rooms may run opposite ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HouseDirection {
+    Heat,
+    Cool,
+}
+
+impl HouseDirection {
+    fn zone_mode(self) -> ZoneMode {
+        match self {
+            Self::Heat => ZoneMode::Heat,
+            Self::Cool => ZoneMode::Cool,
+        }
+    }
+}
+
+/// Which way the house runs. November to March it heats and June to
+/// September it cools, unless the rooms average hot or cold against the
+/// season. In April, May and October it goes by the average: heat when it
+/// is nearer cold than hot. With no readings it keeps its last direction,
+/// else heats.
+pub fn choose_direction(
+    month: u32,
+    average_f: Option<f64>,
+    previous: Option<HouseDirection>,
+) -> HouseDirection {
+    use HouseDirection::{Cool, Heat};
+    let Some(average_f) = average_f else {
+        return previous.unwrap_or(match month {
+            6..=9 => Cool,
+            _ => Heat,
+        });
+    };
+    match month {
+        11 | 12 | 1..=3 => {
+            if average_f > HOT_F {
+                Cool
+            } else {
+                Heat
+            }
+        }
+        6..=9 => {
+            if average_f < COLD_F {
+                Heat
+            } else {
+                Cool
+            }
+        }
+        _ => {
+            let middle = (COLD_F + HOT_F) / 2.0;
+            match previous {
+                Some(Cool) if average_f > middle - DIRECTION_SWITCH_MARGIN_F => Cool,
+                Some(Heat) if average_f < middle + DIRECTION_SWITCH_MARGIN_F => Heat,
+                _ if average_f < middle => Heat,
+                _ => Cool,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HomeSensorReading {
@@ -79,10 +147,11 @@ pub struct HomeZone {
     pub cool_setpoint_c: Option<f64>,
 }
 
-/// What a room is set to. With a paired monitor, OA keeps the room at
-/// `target_temp_f` by switching the unit on and off around it; Auto picks
-/// heat or cool from the reading. Without one, the unit's own thermostat
-/// holds the set temperature.
+/// What a room is set to: off, or on at `target_temp_f`. Auto, heat and cool
+/// all mean on; whether the room heats or cools is the house's
+/// [`HouseDirection`], since one outdoor unit serves every room. With a
+/// paired monitor, OA switches the unit on and off around the set
+/// temperature; without one, the unit's own thermostat holds it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ZoneMode {
@@ -219,6 +288,158 @@ struct HomeInner {
     lock_updated_at: Option<f64>,
     lock_error: Option<String>,
     last_lock_command_at: Option<f64>,
+    /// When each alert condition that holds now began, by condition key.
+    alert_since: HashMap<String, f64>,
+    pollen: Option<PollenToday>,
+    pollen_error: Option<String>,
+    hearts: Option<Hearts>,
+    /// Which way the house runs, chosen at each pass.
+    direction: Option<HouseDirection>,
+    plugs: Vec<Plug>,
+    plugs_error: Option<String>,
+}
+
+/// The last hearts someone sent: every other phone rains hearts once.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Hearts {
+    /// Unix milliseconds it was sent; newer hearts have a larger id.
+    pub id: i64,
+    pub sent_at: f64,
+}
+
+/// Resolves configured groups against the rooms Kumo reports. A group with
+/// no room it can find is left out.
+fn group_views(
+    groups: &[crate::config::HomeGroupConfig],
+    zones: &[HomeZoneView],
+) -> Vec<HomeGroupView> {
+    groups
+        .iter()
+        .filter(|group| !group.id.trim().is_empty())
+        .filter_map(|group| {
+            let serials: Vec<String> = zones
+                .iter()
+                .filter(|view| {
+                    group.rooms.is_empty()
+                        || group
+                            .rooms
+                            .iter()
+                            .any(|room| room.trim().eq_ignore_ascii_case(view.zone.name.trim()))
+                })
+                .map(|view| view.zone.serial.clone())
+                .collect();
+            if serials.is_empty() {
+                return None;
+            }
+            Some(HomeGroupView {
+                id: group.id.clone(),
+                name: if group.name.trim().is_empty() {
+                    group.id.clone()
+                } else {
+                    group.name.clone()
+                },
+                serials,
+            })
+        })
+        .collect()
+}
+
+fn minutes_of_day(time: &chrono::DateTime<Local>) -> u32 {
+    time.hour() * 60 + time.minute()
+}
+
+/// Minutes past midnight for `HH:MM`.
+fn parse_clock(value: &str) -> Option<u32> {
+    let (hours, minutes) = value.trim().split_once(':')?;
+    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+/// Whether `minute` falls in `HH:MM-HH:MM`, which may run past midnight.
+fn in_hours(hours: &str, minute: u32) -> bool {
+    let Some((start, end)) = hours.split_once('-') else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (parse_clock(start), parse_clock(end)) else {
+        return false;
+    };
+    if start <= end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+/// The group whose hours cover now, or `off` when the rooms already average
+/// nearer warm than cold while the house heats (nearer cool than hot while
+/// it cools).
+fn suggest_group(
+    groups: &[crate::config::HomeGroupConfig],
+    minute: u32,
+    direction: Option<HouseDirection>,
+    average_f: Option<f64>,
+) -> Option<String> {
+    let group = groups
+        .iter()
+        .find(|group| !group.id.trim().is_empty() && in_hours(&group.hours, minute))?;
+    let middle = (COLD_F + HOT_F) / 2.0;
+    let comfortable = match (direction, average_f) {
+        (Some(HouseDirection::Heat), Some(average_f)) => average_f > middle,
+        (Some(HouseDirection::Cool), Some(average_f)) => average_f < middle,
+        _ => false,
+    };
+    Some(if comfortable {
+        "off".to_string()
+    } else {
+        group.id.clone()
+    })
+}
+
+/// A one-tap scene as the apps list it.
+#[derive(Debug, Clone, Serialize)]
+pub struct HomeSceneView {
+    pub id: String,
+    pub name: String,
+    /// The phone turns its nightlight on too.
+    pub nightlight: bool,
+}
+
+/// A group of rooms as the apps list it, its rooms in app order.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HomeGroupView {
+    pub id: String,
+    pub name: String,
+    pub serials: Vec<String>,
+}
+
+/// What a scene did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SceneOutcome {
+    pub rooms_set: Vec<String>,
+    pub door_locked: bool,
+    /// Parts that failed; the rest still ran.
+    pub errors: Vec<String>,
+}
+
+/// A room's last hours, for the graph in the room sheet.
+#[derive(Debug, Clone, Serialize)]
+pub struct ZoneHistory {
+    pub serial: String,
+    pub hours: u32,
+    /// Ten-minute averages from the paired monitor, oldest first. Empty for a
+    /// room without one.
+    pub points: Vec<HomeHistoryPoint>,
+    /// Heat, cool and off commands in the window, oldest first.
+    pub actions: Vec<HomeHistoryAction>,
+    pub target_temp_f: i64,
+    pub mode: ZoneMode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HomeHistoryAction {
+    /// Unix seconds.
+    pub at: f64,
+    pub action: String,
 }
 
 #[derive(Clone)]
@@ -233,6 +454,11 @@ pub struct HomeState {
     door_lock: Option<Arc<PhilipsClient>>,
     /// Serializes lock commands.
     door_lock_commands: Arc<AsyncMutex<()>>,
+    /// Smart plugs, when `hubspace` is configured.
+    plugs: Option<Arc<HubspaceClient>>,
+    /// Unix seconds the server started; a monitor never heard from counts as
+    /// silent since then.
+    started_at: f64,
 }
 
 /// The front door lock as the Home tab shows it.
@@ -263,6 +489,22 @@ pub struct HomeSnapshot {
     pub max_target_temp_f: i64,
     /// Absent when no lock is configured.
     pub lock: Option<HomeLockView>,
+    pub scenes: Vec<HomeSceneView>,
+    pub groups: Vec<HomeGroupView>,
+    /// Whether the house is heating or cooling; absent before the first pass.
+    pub direction: Option<HouseDirection>,
+    /// The group the apps suggest now (`off` when the house is comfortable
+    /// already); absent when no group's hours cover now.
+    pub suggested_group: Option<String>,
+    /// Conditions the phones notify on, once per id.
+    pub alerts: Vec<HomeAlert>,
+    /// Today's outdoor pollen; absent without a pollen API key or before the
+    /// first fetch.
+    pub pollen: Option<PollenToday>,
+    pub hearts: Option<Hearts>,
+    /// Smart plugs; empty when none are configured or before the first poll.
+    pub plugs: Vec<Plug>,
+    pub plugs_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,6 +553,8 @@ impl HomeState {
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: door_lock_client(&config.home),
             door_lock_commands: Arc::new(AsyncMutex::new(())),
+            plugs: plugs_client(&config.home),
+            started_at: unix_now(),
         }
     }
 
@@ -388,11 +632,13 @@ impl HomeState {
 
     pub fn snapshot(&self) -> HomeSnapshot {
         let now = unix_now();
+        let alerts = self.current_alerts(now);
         let recent_actions = db::recent_home_actions(&self.database_path, RECENT_ACTION_LIMIT)
             .unwrap_or_else(|error| {
                 tracing::warn!("failed to read home actions: {error:#}");
                 Vec::new()
             });
+        let average_f = self.average_temp_f(now);
         let inner = self.read();
         let paired: HashMap<String, String> = inner
             .settings
@@ -410,7 +656,7 @@ impl HomeState {
             .into_iter()
             .map(|mac| self.sensor_view(&inner, &mac, paired.get(&mac).cloned(), now))
             .collect();
-        let zones = order_zones(&inner.zones, &self.config.zone_order)
+        let zones: Vec<HomeZoneView> = order_zones(&inner.zones, &self.config.zone_order)
             .into_iter()
             .map(|zone| {
                 let settings = inner
@@ -437,6 +683,7 @@ impl HomeState {
             })
             .collect();
 
+        let groups = group_views(&self.config.groups, &zones);
         HomeSnapshot {
             enabled: self.config.enabled,
             active_control_enabled: self.config.active_control_enabled,
@@ -456,7 +703,334 @@ impl HomeState {
                 error: inner.lock_error.clone(),
                 allow_unlock: self.config.lock.allow_unlock,
             }),
+            scenes: self
+                .config
+                .scenes
+                .iter()
+                .filter(|scene| !scene.id.trim().is_empty())
+                .map(|scene| HomeSceneView {
+                    id: scene.id.clone(),
+                    name: if scene.name.trim().is_empty() {
+                        scene.id.clone()
+                    } else {
+                        scene.name.clone()
+                    },
+                    nightlight: scene.nightlight,
+                })
+                .collect(),
+            groups,
+            direction: inner.direction,
+            suggested_group: suggest_group(
+                &self.config.groups,
+                minutes_of_day(&Local::now()),
+                inner.direction,
+                average_f,
+            ),
+            alerts,
+            pollen: inner.pollen.clone(),
+            hearts: inner.hearts,
+            plugs: inner.plugs.clone(),
+            plugs_error: inner.plugs_error.clone(),
         }
+    }
+
+    /// The alert conditions that hold now, each with the time it began.
+    fn current_alerts(&self, now: f64) -> Vec<HomeAlert> {
+        let local = Local::now();
+        let clock = |at: f64| {
+            chrono::DateTime::from_timestamp(at as i64, 0)
+                .map(|at| at.with_timezone(&Local).format("%-I:%M %p").to_string())
+                .unwrap_or_default()
+        };
+        let mut inner = self.write();
+        let active: HashSet<String> = inner.alert_since.keys().cloned().collect();
+        let conditions = {
+            let inner = &*inner;
+            let stale_after = self.config.sensor_stale_seconds as f64;
+            let paired: HashMap<&str, &HomeZone> = inner
+                .zones
+                .iter()
+                .filter_map(|zone| {
+                    let mac = inner
+                        .settings
+                        .zones
+                        .get(&zone.serial)?
+                        .sensor_mac
+                        .as_deref()?;
+                    Some((mac, zone))
+                })
+                .collect();
+            let names: Vec<(String, Option<&HomeZone>)> = self
+                .sensor_macs()
+                .into_iter()
+                .map(|mac| {
+                    let zone = paired.get(mac.as_str()).copied();
+                    (mac, zone)
+                })
+                .collect();
+            let labels: Vec<String> = names
+                .iter()
+                .map(|(mac, zone)| match zone {
+                    Some(zone) => zone.name.clone(),
+                    None => self.sensor_view(inner, mac, None, now).name,
+                })
+                .collect();
+            let monitors = names
+                .iter()
+                .zip(labels.iter())
+                .map(|((mac, zone), label)| MonitorInput {
+                    mac,
+                    label,
+                    zone_serial: zone.map(|zone| zone.serial.as_str()),
+                    reading: inner.sensors.get(mac),
+                })
+                .collect();
+            let rooms = paired
+                .iter()
+                .map(|(mac, zone)| RoomInput {
+                    serial: &zone.serial,
+                    name: &zone.name,
+                    reading: inner
+                        .sensors
+                        .get(*mac)
+                        .filter(|reading| now - reading.received_at <= stale_after),
+                })
+                .collect();
+            let inputs = AlertInputs {
+                now,
+                local_hour: chrono::Timelike::hour(&local),
+                server_started_at: self.started_at,
+                door: inner.lock.as_ref().map(|lock| DoorInput {
+                    locked: lock.locked,
+                    state_changed_at: lock.state_changed_at,
+                }),
+                monitors,
+                rooms,
+                pollen: inner.pollen.as_ref(),
+                pollen_alert_index: self.config.pollen.alert_index,
+                clock: &clock,
+            };
+            home_alerts::evaluate(&self.config.alerts, &inputs, &active)
+        };
+        let keys: HashSet<&str> = conditions.iter().map(|alert| alert.key.as_str()).collect();
+        inner
+            .alert_since
+            .retain(|key, _| keys.contains(key.as_str()));
+        let mut alerts: Vec<HomeAlert> = conditions
+            .into_iter()
+            .map(|condition| {
+                let since = *inner
+                    .alert_since
+                    .entry(condition.key.clone())
+                    .or_insert(now);
+                HomeAlert {
+                    id: format!("{}:{}", condition.key, since as i64),
+                    kind: condition.kind,
+                    zone_serial: condition.zone_serial,
+                    title: condition.title,
+                    body: condition.body,
+                    since,
+                }
+            })
+            .collect();
+        alerts.sort_by(|a, b| a.since.total_cmp(&b.since));
+        alerts
+    }
+
+    /// Records hearts for the other phones to rain.
+    pub fn send_hearts(&self) -> Hearts {
+        let now = unix_now();
+        let hearts = Hearts {
+            id: (now * 1000.0) as i64,
+            sent_at: now,
+        };
+        self.write().hearts = Some(hearts);
+        hearts
+    }
+
+    /// Runs a configured scene: sets its rooms and locks the door if asked.
+    /// A part that fails is reported and the rest still run.
+    pub async fn run_scene(&self, id: &str) -> Result<SceneOutcome> {
+        let scene = self
+            .config
+            .scenes
+            .iter()
+            .find(|scene| scene.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown scene {id}"))?;
+        let label = if scene.name.trim().is_empty() {
+            scene.id.clone()
+        } else {
+            scene.name.clone()
+        };
+        let mut outcome = SceneOutcome::default();
+        for room in &scene.rooms {
+            let zone = self
+                .read()
+                .zones
+                .iter()
+                .find(|zone| zone.name.trim().eq_ignore_ascii_case(room.name.trim()))
+                .cloned();
+            let Some(zone) = zone else {
+                outcome.errors.push(format!("no room called {}", room.name));
+                continue;
+            };
+            let update = HomeZoneSettingsUpdate {
+                sensor_mac: None,
+                mode: Some(room.mode.clone()),
+                target_temp_f: room.target_temp_f,
+            };
+            let result = match self.update_zone_settings(&zone.serial, update) {
+                Ok(_) => self.apply_zone_now(&zone.serial).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => outcome.rooms_set.push(zone.name.clone()),
+                Err(error) => outcome.errors.push(format!("{}: {error:#}", zone.name)),
+            }
+        }
+        if scene.lock_door {
+            match self.command_door_lock(true, &label).await {
+                Ok(()) => outcome.door_locked = true,
+                Err(error) => outcome.errors.push(format!("front door: {error:#}")),
+            }
+        }
+        tracing::info!(
+            "scene {label}: rooms {:?}, door locked {}, errors {:?}",
+            outcome.rooms_set,
+            outcome.door_locked,
+            outcome.errors
+        );
+        Ok(outcome)
+    }
+
+    /// A room's last `hours`, from its paired monitor and the commands sent.
+    pub fn zone_history(&self, serial: &str, hours: u32) -> Result<ZoneHistory> {
+        let hours = hours.clamp(1, 72);
+        let settings = {
+            let inner = self.read();
+            if !inner.zones.iter().any(|zone| zone.serial == serial) {
+                bail!("unknown home zone {serial}");
+            }
+            inner
+                .settings
+                .zones
+                .get(serial)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let since = Local::now() - chrono::Duration::hours(hours as i64);
+        let since = since.format("%Y-%m-%d %H:%M:%S").to_string();
+        let points = match settings.sensor_mac.as_deref() {
+            Some(mac) => db::home_sensor_history(&self.database_path, mac, &since)?,
+            None => Vec::new(),
+        };
+        let actions = db::home_actions_since(&self.database_path, serial, &since)?
+            .into_iter()
+            .filter_map(|row| {
+                Some(HomeHistoryAction {
+                    at: local_timestamp(&row.timestamp)?,
+                    action: row.action,
+                })
+            })
+            .collect();
+        Ok(ZoneHistory {
+            serial: serial.to_string(),
+            hours,
+            points,
+            actions,
+            target_temp_f: settings.target_temp_f,
+            mode: settings.mode,
+        })
+    }
+
+    pub fn pollen_enabled(&self) -> bool {
+        self.config.enabled && self.config.pollen.enabled()
+    }
+
+    pub async fn refresh_pollen(&self) {
+        match pollen::fetch_today(&self.config.pollen, unix_now()).await {
+            Ok(today) => {
+                let mut inner = self.write();
+                inner.pollen = Some(today);
+                inner.pollen_error = None;
+            }
+            Err(error) => {
+                tracing::warn!("pollen fetch failed: {error:#}");
+                self.write().pollen_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    pub fn has_plugs(&self) -> bool {
+        self.plugs.is_some()
+    }
+
+    /// Reads the plugs from the HubSpace cloud.
+    pub async fn refresh_plugs(&self) {
+        let Some(client) = self.plugs.clone() else {
+            return;
+        };
+        let result = client.plugs().await;
+        let mut inner = self.write();
+        match result {
+            Ok(plugs) => {
+                inner.plugs = plugs;
+                inner.plugs_error = None;
+            }
+            Err(error) => {
+                tracing::warn!("smart plug poll failed: {error:#}");
+                inner.plugs_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    /// Turns a plug on or off from the apps. Never called by automation.
+    pub async fn command_plug(&self, id: &str, on: bool, requested_by: &str) -> Result<()> {
+        let client = self
+            .plugs
+            .clone()
+            .ok_or_else(|| anyhow!("no smart plugs are configured"))?;
+        let known = self.read().plugs.iter().find(|plug| plug.id == id).cloned();
+        let plug = match known {
+            Some(plug) => plug,
+            None => client
+                .plugs()
+                .await?
+                .into_iter()
+                .find(|plug| plug.id == id)
+                .ok_or_else(|| anyhow!("no smart plug {id}"))?,
+        };
+        let result = client.set_power(&plug, on).await;
+        let action = if on { "on" } else { "off" };
+        let row = HomeActionRow {
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            zone_serial: format!("plug-{}", plug.id),
+            zone_name: Some(plug.name.clone()),
+            action: if result.is_ok() {
+                format!("plug {action}")
+            } else {
+                format!("plug {action} failed")
+            },
+            setpoint_c: None,
+            temp_c: None,
+            source: "manual".to_string(),
+            reason: Some(format!("Home tab ({requested_by})")),
+        };
+        if let Err(error) = db::insert_home_action(&self.database_path, &row) {
+            tracing::warn!("failed to log smart plug command: {error:#}");
+        }
+        result?;
+        tracing::info!("smart plug {} turned {action} by {requested_by}", plug.name);
+        if let Some(current) = self.write().plugs.iter_mut().find(|plug| plug.id == id) {
+            current.on = Some(on);
+        }
+        let home = self.clone();
+        tokio::spawn(async move {
+            time::sleep(Duration::from_secs(PLUG_CONFIRM_DELAY_SECONDS)).await;
+            home.refresh_plugs().await;
+        });
+        Ok(())
     }
 
     pub fn has_door_lock(&self) -> bool {
@@ -629,8 +1203,9 @@ impl HomeState {
         &self,
         serial: &str,
         now: f64,
-    ) -> Option<(HomeZone, HomeZoneSettings, ZoneDecision)> {
+    ) -> Option<(HomeZone, HomeZoneSettings, HouseDirection, ZoneDecision)> {
         let inner = self.read();
+        let direction = inner.direction.unwrap_or(HouseDirection::Heat);
         let zone = inner.zones.iter().find(|zone| zone.serial == serial)?;
         let settings = inner
             .settings
@@ -643,12 +1218,67 @@ impl HomeState {
             .as_ref()
             .and_then(|mac| inner.sensors.get(mac));
         let runtime = inner.runtime.get(serial).cloned().unwrap_or_default();
-        let decision = decide_zone(zone, &settings, sensor, &runtime, &self.config, now);
-        Some((zone.clone(), settings, decision))
+        let decision = decide_zone(
+            zone,
+            &settings,
+            sensor,
+            &runtime,
+            &self.config,
+            now,
+            direction,
+        );
+        Some((zone.clone(), settings, direction, decision))
+    }
+
+    /// The rooms' average temperature: each room's fresh monitor reading, else
+    /// the unit's own.
+    fn average_temp_f(&self, now: f64) -> Option<f64> {
+        let inner = self.read();
+        let temps: Vec<f64> = inner
+            .zones
+            .iter()
+            .filter_map(|zone| {
+                let monitor = inner
+                    .settings
+                    .zones
+                    .get(&zone.serial)
+                    .and_then(|settings| settings.sensor_mac.as_ref())
+                    .and_then(|mac| inner.sensors.get(mac))
+                    .filter(|reading| {
+                        now - reading.received_at <= self.config.sensor_stale_seconds as f64
+                    })
+                    .and_then(|reading| reading.temp_c);
+                monitor.or(zone.room_temp_c)
+            })
+            .map(celsius_to_fahrenheit)
+            .collect();
+        (!temps.is_empty()).then(|| temps.iter().sum::<f64>() / temps.len() as f64)
+    }
+
+    /// Picks the house's direction for this pass.
+    fn update_direction(&self) -> HouseDirection {
+        let average_f = self.average_temp_f(unix_now());
+        let month = Local::now().month();
+        let mut inner = self.write();
+        let previous = inner.direction;
+        let direction = choose_direction(month, average_f, previous);
+        if previous != Some(direction) {
+            tracing::info!(
+                "home: the house now {} (rooms average {:?}F)",
+                match direction {
+                    HouseDirection::Heat => "heats",
+                    HouseDirection::Cool => "cools",
+                },
+                average_f.map(|f| (f * 10.0).round() / 10.0)
+            );
+        }
+        inner.direction = Some(direction);
+        direction
     }
 
     pub async fn run_automation(&self) {
         let _guard = self.command_lock.lock().await;
+        self.update_direction();
         let serials: Vec<String> = self
             .read()
             .zones
@@ -659,7 +1289,9 @@ impl HomeState {
         for serial in serials {
             // Decide each zone just before acting on it: a settings change
             // made while an earlier zone's write was in flight must count.
-            self.run_zone(&serial, "automation").await;
+            // A failed write is logged in the zone's status and retried
+            // at the next poll.
+            let _ = self.run_zone(&serial, "automation").await;
         }
     }
 
@@ -685,8 +1317,10 @@ impl HomeState {
                 .unwrap_or_default()
         };
         if mode != ZoneMode::Off {
-            self.run_zone(serial, "app").await;
-            return Ok(());
+            if self.read().direction.is_none() {
+                self.update_direction();
+            }
+            return self.run_zone(serial, "app").await;
         }
         if zone.mode != "off" {
             self.send(&zone, HvacModeCommand::new(HvacControlMode::Off, None))
@@ -698,11 +1332,12 @@ impl HomeState {
         Ok(())
     }
 
-    /// One zone's decision, acted on. Callers hold `command_lock`.
-    async fn run_zone(&self, serial: &str, source: &str) {
+    /// One zone's decision, acted on. Callers hold `command_lock`. A failed
+    /// write is logged in the zone's status and returned.
+    async fn run_zone(&self, serial: &str, source: &str) -> Result<()> {
         let now = unix_now();
-        let Some((zone, settings, decision)) = self.decide_zone_now(serial, now) else {
-            return;
+        let Some((zone, settings, direction, decision)) = self.decide_zone_now(serial, now) else {
+            return Ok(());
         };
         match decision {
             ZoneDecision::Idle(status) => self.set_status(&zone.serial, status),
@@ -716,17 +1351,23 @@ impl HomeState {
                         &zone.serial,
                         format!("would {action} at {temp_f:.1}F (home control is off)"),
                     );
-                    return;
+                    return Ok(());
                 }
                 let reason = format!("{action} at {temp_f:.1}F");
                 match self.send(&zone, command).await {
                     Ok(()) => {
                         self.mark_commanded(&zone.serial, command.mode, now, None);
-                        self.write()
-                            .runtime
-                            .entry(zone.serial.clone())
-                            .or_default()
-                            .applied_setting = Some((settings.mode, settings.target_temp_f));
+                        // Only a room without a monitor hands its set
+                        // temperature to the unit; a monitored room's command
+                        // carries a backstop setpoint instead.
+                        if settings.sensor_mac.is_none() {
+                            self.write()
+                                .runtime
+                                .entry(zone.serial.clone())
+                                .or_default()
+                                .applied_setting =
+                                Some((direction.zone_mode(), settings.target_temp_f));
+                        }
                         self.set_status(&zone.serial, reason.clone());
                         self.log_action(
                             &zone,
@@ -740,10 +1381,12 @@ impl HomeState {
                     Err(error) => {
                         tracing::warn!("home zone {} write failed: {error:#}", zone.name);
                         self.set_status(&zone.serial, format!("{action} failed: {error}"));
+                        return Err(error);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// A mode change asked for from the Home tab. Holds automation for the
@@ -831,6 +1474,9 @@ impl HomeState {
             .get(serial)
             .cloned()
             .unwrap_or_default();
+        let pairing_changed = sensor_mac
+            .as_ref()
+            .is_some_and(|mac| *mac != settings.sensor_mac);
         if let Some(sensor_mac) = sensor_mac {
             settings.sensor_mac = sensor_mac;
         }
@@ -844,17 +1490,30 @@ impl HomeState {
         settings.validate()?;
 
         let mut next = inner.settings.clone();
+        let mut repaired = Vec::new();
+        if pairing_changed {
+            repaired.push(serial.to_string());
+        }
         if let Some(mac) = settings.sensor_mac.clone() {
             // A monitor drives one zone at most.
             for (other_serial, other) in next.zones.iter_mut() {
                 if other_serial != serial && other.sensor_mac.as_deref() == Some(mac.as_str()) {
                     other.sensor_mac = None;
+                    repaired.push(other_serial.clone());
                 }
             }
         }
         next.zones.insert(serial.to_string(), settings.clone());
         db::set_setting(&self.database_path, HOME_SETTINGS_KEY, &next)?;
         inner.settings = next;
+        // A room that gains or loses its monitor must hand its set
+        // temperature to the unit afresh: whatever the unit holds now came
+        // from the other control path.
+        for serial in repaired {
+            if let Some(runtime) = inner.runtime.get_mut(&serial) {
+                runtime.applied_setting = None;
+            }
+        }
         Ok(settings)
     }
 
@@ -975,6 +1634,36 @@ impl HomeState {
 const LOCK_ACTION_ID: &str = "front-door-lock";
 const LOCK_COMMAND_INTERVAL_SECONDS: f64 = 5.0;
 const LOCK_CONFIRM_DELAY_SECONDS: u64 = 15;
+const PLUG_CONFIRM_DELAY_SECONDS: u64 = 5;
+
+fn plugs_client(config: &HomeConfig) -> Option<Arc<HubspaceClient>> {
+    if !config.enabled || !config.hubspace.is_configured() {
+        return None;
+    }
+    match HubspaceClient::new(&config.hubspace) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(error) => {
+            tracing::warn!("smart plugs disabled: {error:#}");
+            None
+        }
+    }
+}
+
+/// Polls the smart plugs' state.
+pub fn start_plug_poll(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.has_plugs() {
+        return None;
+    }
+    let interval_seconds = home.config.hubspace.poll_interval_seconds.max(15);
+    Some(tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            home.refresh_plugs().await;
+        }
+    }))
+}
 
 fn door_lock_client(config: &HomeConfig) -> Option<Arc<PhilipsClient>> {
     if !config.enabled || !config.lock.is_configured() {
@@ -1018,6 +1707,22 @@ pub fn home_sensor_macs(config: &HomeConfig) -> Vec<String> {
     macs.sort();
     macs.dedup();
     macs
+}
+
+/// Fetches today's pollen every `home.pollen.refresh_minutes`.
+pub fn start_pollen_poll(home: HomeState) -> Option<JoinHandle<()>> {
+    if !home.pollen_enabled() {
+        return None;
+    }
+    let interval_seconds = home.config.pollen.refresh_minutes.max(30) * 60;
+    Some(tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            home.refresh_pollen().await;
+        }
+    }))
 }
 
 /// Polls the home zones and runs automation after each read.
@@ -1098,13 +1803,14 @@ pub fn decide_zone(
     runtime: &ZoneRuntime,
     config: &HomeConfig,
     now: f64,
+    direction: HouseDirection,
 ) -> ZoneDecision {
     let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
     if settings.mode == ZoneMode::Off {
         return idle("off");
     }
     if settings.sensor_mac.is_none() {
-        return decide_thermostat_zone(zone, settings, runtime, config, now);
+        return decide_thermostat_zone(zone, settings, runtime, config, now, direction);
     }
     let Some(sensor) = sensor else {
         return idle("waiting for the monitor");
@@ -1136,36 +1842,8 @@ pub fn decide_zone(
         action,
         temp_f,
     };
-    match settings.mode {
-        ZoneMode::Off => idle("off"),
-        // Heat below the band and cool above it, each stopping at the set
-        // temperature: the 1.5F either side where nothing runs keeps the
-        // unit from swinging between heat and cool.
-        ZoneMode::Auto => match zone.mode.as_str() {
-            "heat" if temp_f >= target_f => stop("pause heat"),
-            "heat" => idle("heating"),
-            "cool" if temp_f <= target_f => stop("pause cool"),
-            "cool" => idle("cooling"),
-            _ if temp_f <= target_f - width_f => ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Heat,
-                    Some(heat_start_setpoint_c(zone, target_f)),
-                ),
-                action: "start heat",
-                temp_f,
-            },
-            _ if temp_f >= target_f + width_f => ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Cool,
-                    Some(cool_start_setpoint_c(zone, target_f)),
-                ),
-                action: "start cool",
-                temp_f,
-            },
-            "off" => idle("in band"),
-            _ => stop("stop the unit"),
-        },
-        ZoneMode::Heat => {
+    match direction {
+        HouseDirection::Heat => {
             let start = ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Heat,
@@ -1179,12 +1857,12 @@ pub fn decide_zone(
                 "heat" => idle("heating"),
                 _ if temp_f <= target_f - width_f => start,
                 "off" => idle("in band"),
-                // Cool, auto, dry or fan while the room is set to heat, and
-                // no Kumo-app hold is left: the room's setting wins.
+                // Cool, auto, dry or fan while the house heats, and no
+                // Kumo-app hold is left: the house's direction wins.
                 _ => stop("stop the unit"),
             }
         }
-        ZoneMode::Cool => {
+        HouseDirection::Cool => {
             let start = ZoneDecision::Command {
                 command: HvacModeCommand::new(
                     HvacControlMode::Cool,
@@ -1205,14 +1883,15 @@ pub fn decide_zone(
 }
 
 /// A room without a monitor: its set temperature goes to the unit's own
-/// thermostat, and OA only keeps the unit in the room's mode. Auto uses the
-/// unit's dual-setpoint auto around the set temperature.
+/// thermostat, in the house's direction, and OA only keeps the unit in that
+/// mode. Never the unit's own auto, which could cool while the house heats.
 fn decide_thermostat_zone(
     zone: &HomeZone,
     settings: &HomeZoneSettings,
     runtime: &ZoneRuntime,
     config: &HomeConfig,
     now: f64,
+    direction: HouseDirection,
 ) -> ZoneDecision {
     let idle = |reason: &str| ZoneDecision::Idle(reason.to_string());
     if !zone.connected {
@@ -1223,26 +1902,21 @@ fn decide_thermostat_zone(
     }
     let target_f = settings.target_temp_f;
     let target_c = round_half_degree(fahrenheit_to_celsius(target_f as f64));
-    let (command, wanted_mode) = match settings.mode {
-        ZoneMode::Off => return idle("off"),
-        ZoneMode::Heat => (
+    if settings.mode == ZoneMode::Off {
+        return idle("off");
+    }
+    let (command, wanted_mode) = match direction {
+        HouseDirection::Heat => (
             HvacModeCommand::new(HvacControlMode::Heat, Some(target_c)),
             "heat",
         ),
-        ZoneMode::Cool => (
+        HouseDirection::Cool => (
             HvacModeCommand::new(HvacControlMode::Cool, Some(target_c)),
             "cool",
         ),
-        ZoneMode::Auto => (
-            HvacModeCommand::auto(
-                target_c - THERMOSTAT_AUTO_HALF_GAP_C,
-                target_c + THERMOSTAT_AUTO_HALF_GAP_C,
-            ),
-            "auto",
-        ),
     };
     let unit_matches = zone.mode == wanted_mode;
-    if unit_matches && runtime.applied_setting == Some((settings.mode, target_f)) {
+    if unit_matches && runtime.applied_setting == Some((direction.zone_mode(), target_f)) {
         return idle(&format!("the unit holds {target_f}F"));
     }
     if !unit_matches
@@ -1336,6 +2010,15 @@ fn celsius_to_fahrenheit(value: f64) -> f64 {
     value * 9.0 / 5.0 + 32.0
 }
 
+/// A stored local `YYYY-MM-DD HH:MM:SS` as unix seconds.
+fn local_timestamp(value: &str) -> Option<f64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()?;
+    naive
+        .and_local_timezone(Local)
+        .earliest()
+        .map(|at| at.timestamp() as f64)
+}
+
 fn unix_now() -> f64 {
     Local::now().timestamp_millis() as f64 / 1_000.0
 }
@@ -1382,6 +2065,16 @@ mod tests {
         }
     }
 
+    /// The house heats unless the room is set to cool, so the old per-room
+    /// tests read as before.
+    fn direction_for(settings: &HomeZoneSettings) -> HouseDirection {
+        if settings.mode == ZoneMode::Cool {
+            HouseDirection::Cool
+        } else {
+            HouseDirection::Heat
+        }
+    }
+
     fn decide(mode: &str, temp_f: f64, settings: &HomeZoneSettings) -> ZoneDecision {
         decide_zone(
             &zone(mode),
@@ -1390,6 +2083,7 @@ mod tests {
             &ZoneRuntime::default(),
             &HomeConfig::default(),
             NOW,
+            direction_for(settings),
         )
     }
 
@@ -1444,35 +2138,73 @@ mod tests {
     }
 
     #[test]
-    fn auto_heats_below_the_band_cools_above_it_and_stops_at_the_set_temperature() {
+    fn a_room_follows_the_house_direction_whatever_it_is_set_to() {
+        // Set to 67F and reading 71.4F while the house heats: leave it
+        // alone, never cool it.
+        for mode in [ZoneMode::Auto, ZoneMode::Heat, ZoneMode::Cool] {
+            let settings = HomeZoneSettings {
+                mode,
+                target_temp_f: 67,
+                ..enabled_settings()
+            };
+            let decision = decide_zone(
+                &zone("off"),
+                &settings,
+                Some(&reading_f(71.4)),
+                &ZoneRuntime::default(),
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            );
+            assert!(
+                matches!(decision, ZoneDecision::Idle(_)),
+                "{mode:?}: {decision:?}"
+            );
+        }
+        // A unit left cooling while the house heats is stopped.
         let settings = HomeZoneSettings {
             mode: ZoneMode::Auto,
             ..enabled_settings()
         };
-        assert_eq!(
-            commanded_mode(&decide("off", 68.5, &settings)),
-            Some(HvacControlMode::Heat)
+        let decision = decide_zone(
+            &zone("cool"),
+            &settings,
+            Some(&reading_f(70.0)),
+            &ZoneRuntime::default(),
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Heat,
         );
-        assert_eq!(
-            commanded_mode(&decide("off", 71.5, &settings)),
-            Some(HvacControlMode::Cool)
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Off));
+        // And when the house cools, the same room cools above its band.
+        let decision = decide_zone(
+            &zone("off"),
+            &settings,
+            Some(&reading_f(72.0)),
+            &ZoneRuntime::default(),
+            &HomeConfig::default(),
+            NOW,
+            HouseDirection::Cool,
         );
-        assert_eq!(commanded_mode(&decide("off", 70.9, &settings)), None);
-        assert_eq!(commanded_mode(&decide("heat", 69.9, &settings)), None);
-        assert_eq!(
-            commanded_mode(&decide("heat", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
-        assert_eq!(commanded_mode(&decide("cool", 70.1, &settings)), None);
-        assert_eq!(
-            commanded_mode(&decide("cool", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
-        // The unit in its own auto mode is stopped and left to OA.
-        assert_eq!(
-            commanded_mode(&decide("auto", 70.0, &settings)),
-            Some(HvacControlMode::Off)
-        );
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Cool));
+    }
+
+    #[test]
+    fn the_house_heats_in_winter_cools_in_summer_and_goes_by_feel_between() {
+        use HouseDirection::{Cool, Heat};
+        assert_eq!(choose_direction(12, Some(71.0), None), Heat);
+        assert_eq!(choose_direction(12, Some(84.0), Some(Heat)), Cool);
+        assert_eq!(choose_direction(8, Some(71.0), None), Cool);
+        assert_eq!(choose_direction(8, Some(65.0), Some(Cool)), Heat);
+        // April: nearer cold than hot heats; a switch needs 2F past 75F.
+        assert_eq!(choose_direction(4, Some(71.0), None), Heat);
+        assert_eq!(choose_direction(4, Some(76.0), Some(Heat)), Heat);
+        assert_eq!(choose_direction(4, Some(77.5), Some(Heat)), Cool);
+        assert_eq!(choose_direction(4, Some(74.0), Some(Cool)), Cool);
+        assert_eq!(choose_direction(4, Some(72.5), Some(Cool)), Heat);
+        // No readings: keep going, else the season's way.
+        assert_eq!(choose_direction(1, None, Some(Cool)), Cool);
+        assert_eq!(choose_direction(7, None, None), Cool);
     }
 
     fn thermostat(unit_mode: &str, mode: ZoneMode, runtime: &ZoneRuntime) -> ZoneDecision {
@@ -1489,6 +2221,7 @@ mod tests {
             runtime,
             &HomeConfig::default(),
             NOW,
+            direction_for(&settings),
         )
     }
 
@@ -1502,11 +2235,11 @@ mod tests {
             }
             other => panic!("expected a command, got {other:?}"),
         }
+        // On (auto) heats with the house: never the unit's own auto.
         match thermostat("off", ZoneMode::Auto, &runtime) {
             ZoneDecision::Command { command, .. } => {
-                assert_eq!(command.mode, HvacControlMode::Auto);
-                assert_eq!(command.heat_setpoint_c, Some(19.0));
-                assert_eq!(command.cool_setpoint_c, Some(21.0));
+                assert_eq!(command.mode, HvacControlMode::Heat);
+                assert_eq!(command.setpoint_c, Some(20.0));
             }
             other => panic!("expected a command, got {other:?}"),
         }
@@ -1584,6 +2317,7 @@ mod tests {
             &ZoneRuntime::default(),
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(decision, ZoneDecision::Idle("monitor is offline".into()));
     }
@@ -1602,6 +2336,7 @@ mod tests {
             &held,
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(commanded_mode(&decision), None);
 
@@ -1616,6 +2351,7 @@ mod tests {
             &recent,
             &HomeConfig::default(),
             NOW,
+            HouseDirection::Heat,
         );
         assert_eq!(commanded_mode(&decision), None);
     }
@@ -1695,6 +2431,161 @@ mod tests {
         .expect("legacy settings");
         off.migrate();
         assert_eq!(off.mode, ZoneMode::Off);
+    }
+
+    fn test_home(zones: Vec<HomeZone>, sensors: &[&str]) -> (HomeState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database_path = dir.path().join("test.db");
+        db::migrate_database(&database_path).expect("migrate");
+        let config = HomeConfig {
+            enabled: true,
+            sensors: sensors
+                .iter()
+                .map(|mac| crate::config::HomeSensorConfig {
+                    mac: mac.to_string(),
+                    name: None,
+                })
+                .collect(),
+            ..HomeConfig::default()
+        };
+        let home = HomeState {
+            inner: Arc::new(RwLock::new(HomeInner {
+                zones,
+                ..HomeInner::default()
+            })),
+            config: Arc::new(config),
+            mitsubishi: Arc::new(MitsubishiConfig::default()),
+            database_path,
+            command_lock: Arc::new(AsyncMutex::new(())),
+            door_lock: None,
+            plugs: None,
+            door_lock_commands: Arc::new(AsyncMutex::new(())),
+            started_at: 0.0,
+        };
+        (home, dir)
+    }
+
+    #[test]
+    fn pairing_a_monitor_forgets_what_the_unit_thermostat_was_given() {
+        let mut a = zone("heat");
+        a.serial = "A".into();
+        let mut b = zone("heat");
+        b.serial = "B".into();
+        let (home, _dir) = test_home(vec![a, b], &["AABBCCDDEEFF"]);
+        let pair = || HomeZoneSettingsUpdate {
+            sensor_mac: Some("AABBCCDDEEFF".into()),
+            ..HomeZoneSettingsUpdate::default()
+        };
+        home.update_zone_settings("A", pair()).unwrap();
+        for serial in ["A", "B"] {
+            home.write()
+                .runtime
+                .entry(serial.to_string())
+                .or_default()
+                .applied_setting = Some((ZoneMode::Heat, 68));
+        }
+        // Moving the monitor to B unpairs A: both must hand over afresh.
+        home.update_zone_settings("B", pair()).unwrap();
+        let inner = home.read();
+        assert_eq!(inner.runtime["A"].applied_setting, None);
+        assert_eq!(inner.runtime["B"].applied_setting, None);
+        drop(inner);
+
+        // A set temperature change alone keeps the record; the setting itself
+        // differs, which is what triggers a new handoff.
+        home.write().runtime.get_mut("A").unwrap().applied_setting = Some((ZoneMode::Heat, 68));
+        let update = HomeZoneSettingsUpdate {
+            target_temp_f: Some(70),
+            ..HomeZoneSettingsUpdate::default()
+        };
+        home.update_zone_settings("A", update).unwrap();
+        assert_eq!(
+            home.read().runtime["A"].applied_setting,
+            Some((ZoneMode::Heat, 68))
+        );
+    }
+
+    #[test]
+    fn scenes_and_hearts_show_in_the_snapshot() {
+        let (mut home, _dir) = test_home(vec![zone("off")], &[]);
+        let mut config = (*home.config).clone();
+        config.scenes = vec![crate::config::HomeSceneConfig {
+            id: "goodnight".into(),
+            name: "Goodnight".into(),
+            lock_door: true,
+            nightlight: true,
+            rooms: Vec::new(),
+        }];
+        home.config = Arc::new(config);
+        assert!(home.snapshot().hearts.is_none());
+        let hearts = home.send_hearts();
+        let snapshot = home.snapshot();
+        assert_eq!(snapshot.hearts, Some(hearts));
+        assert_eq!(snapshot.scenes.len(), 1);
+        assert_eq!(snapshot.scenes[0].name, "Goodnight");
+        assert!(snapshot.scenes[0].nightlight);
+    }
+
+    #[test]
+    fn groups_list_their_rooms_in_app_order() {
+        let mut a = zone("off");
+        a.name = "Living room".into();
+        a.serial = "A".into();
+        let mut b = zone("off");
+        b.name = "Guest room".into();
+        b.serial = "B".into();
+        let (mut home, _dir) = test_home(vec![a, b], &[]);
+        let mut config = (*home.config).clone();
+        config.zone_order = vec!["guest room".into()];
+        let group = |id: &str, rooms: &[&str]| crate::config::HomeGroupConfig {
+            id: id.into(),
+            name: String::new(),
+            rooms: rooms.iter().map(|room| room.to_string()).collect(),
+            hours: String::new(),
+        };
+        config.groups = vec![
+            group("all", &[]),
+            group("living", &["LIVING ROOM"]),
+            group("missing", &["Attic"]),
+        ];
+        home.config = Arc::new(config);
+        let groups = home.snapshot().groups;
+        assert_eq!(groups.len(), 2, "a group with no known room is left out");
+        assert_eq!(groups[0].name, "all");
+        assert_eq!(groups[0].serials, vec!["B", "A"]);
+        assert_eq!(groups[1].serials, vec!["A"]);
+    }
+
+    #[test]
+    fn the_group_for_the_time_of_day_is_suggested() {
+        let group = |id: &str, hours: &str| crate::config::HomeGroupConfig {
+            id: id.into(),
+            hours: hours.into(),
+            ..Default::default()
+        };
+        let groups = vec![
+            group("living", "06:00-18:00"),
+            group("house", "18:00-21:30"),
+            group("bedrooms", "21:30-06:00"),
+            group("guests", ""),
+        ];
+        let at = |clock: &str| parse_clock(clock).unwrap();
+        let heat = Some(HouseDirection::Heat);
+        let suggest = |minute, average| suggest_group(&groups, minute, heat, average);
+        assert_eq!(suggest(at("07:00"), Some(66.0)).as_deref(), Some("living"));
+        assert_eq!(suggest(at("19:00"), Some(66.0)).as_deref(), Some("house"));
+        assert_eq!(
+            suggest(at("23:00"), Some(66.0)).as_deref(),
+            Some("bedrooms")
+        );
+        assert_eq!(suggest(at("02:00"), None).as_deref(), Some("bedrooms"));
+        // Warm already while the house heats: nothing needs to run.
+        assert_eq!(suggest(at("23:00"), Some(77.0)).as_deref(), Some("off"));
+        assert_eq!(
+            suggest_group(&groups[3..], at("12:00"), heat, Some(66.0)),
+            None
+        );
+        assert!(!in_hours("25:00-06:00", at("02:00")));
     }
 
     #[test]

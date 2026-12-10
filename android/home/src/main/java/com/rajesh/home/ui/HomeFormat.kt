@@ -112,11 +112,13 @@ fun humidityNote(percent: Double?): String? = when {
     else -> "Humid"
 }
 
+/** The colour of "on" while the house heats ("heat") or cools ("cool"). */
+fun directionColor(direction: String?): Color = if (direction == "cool") HomeColors.Cool else HomeColors.Heat
+
+/** An on room that is resting is green whatever it was saved as; running rooms take the heat or cool colour. */
 fun modeColor(mode: RoomMode): Color = when (mode) {
-    RoomMode.Heat -> HomeColors.Heat
-    RoomMode.Cool -> HomeColors.Cool
-    RoomMode.Auto -> HomeColors.Auto
     RoomMode.Off -> HomeColors.Label
+    else -> HomeColors.Auto
 }
 
 /** One line under a room's name: what it is doing, in plain words. */
@@ -127,7 +129,7 @@ fun roomStatus(zone: HouseZone, mode: RoomMode, targetF: Int, unit: TempUnit): S
         mode == RoomMode.Off -> if (zone.activity == "off") "Off" else "Off · unit running"
         zone.activity == "heating" -> "Heating to $target"
         zone.activity == "cooling" -> "Cooling to $target"
-        else -> "${mode.label} · set to $target"
+        else -> "On · set to $target"
     }
 }
 

@@ -28,6 +28,8 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val httpClientFactory = HttpClientFactory(settingsRepository)
     @Volatile private var client: OkHttpClient? = null
+    /** The credentials [client] was built with; pairing again replaces them. */
+    @Volatile private var clientIdentity: String? = null
 
     suspend fun snapshot(): HouseSnapshot =
         json.decodeFromString(HouseSnapshot.serializer(), request("house", body = null))
@@ -43,6 +45,28 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         )
     }
 
+    /** Runs a scene such as Goodnight. Parts that failed are listed in the outcome. */
+    suspend fun runScene(id: String): SceneOutcome {
+        val text = request("house/scenes/${encode(id)}", JsonObject(emptyMap()), allowPartial = true)
+        val outcome = json.parseToJsonElement(text).jsonObject["outcome"]
+            ?: return SceneOutcome()
+        return json.decodeFromJsonElement(SceneOutcome.serializer(), outcome)
+    }
+
+    /** Sends hearts to the other phones. Returns their id. */
+    suspend fun sendHearts(): HouseHearts {
+        val text = request("house/hearts", JsonObject(emptyMap()))
+        val hearts = json.parseToJsonElement(text).jsonObject["hearts"]
+            ?: throw IOException("No hearts in the reply")
+        return json.decodeFromJsonElement(HouseHearts.serializer(), hearts)
+    }
+
+    suspend fun history(serial: String, hours: Int = 24): ZoneHistory =
+        json.decodeFromString(
+            ZoneHistory.serializer(),
+            request("house/zones/${encode(serial)}/history?hours=$hours", body = null),
+        )
+
     suspend fun resumeZone(serial: String) {
         post("house/zones/${encode(serial)}/resume", JsonObject(emptyMap()))
     }
@@ -57,17 +81,34 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         )
     }
 
+    suspend fun setPlug(id: String, on: Boolean) {
+        post("house/plugs/${encode(id)}", buildJsonObject { put("on", on) })
+    }
+
     private suspend fun post(path: String, body: JsonObject) {
         request(path, body)
     }
 
-    private suspend fun request(path: String, body: JsonObject?): String {
+    private suspend fun request(path: String, body: JsonObject?, allowPartial: Boolean = false): String {
         val serverUrl = settingsRepository.serverUrl.first().trimEnd('/')
-        val http = client ?: httpClientFactory.create(
-            connectTimeoutSeconds = 10,
-            // Lock commands wait on the Philips cloud.
-            readTimeoutSeconds = 30,
-        ).also { client = it }
+        val identity = listOf(
+            settingsRepository.deviceCertificateAlias.first(),
+            settingsRepository.deviceCertificateChainPem.first().hashCode().toString(),
+            settingsRepository.jwtToken.first().hashCode().toString(),
+        ).joinToString("|")
+        val cached = client
+        val http = if (cached != null && clientIdentity == identity) {
+            cached
+        } else {
+            httpClientFactory.create(
+                connectTimeoutSeconds = 10,
+                // Lock commands and scenes wait on the Philips cloud.
+                readTimeoutSeconds = 45,
+            ).also {
+                client = it
+                clientIdentity = identity
+            }
+        }
 
         val builder = Request.Builder().url("$serverUrl/$path")
         if (body != null) {
@@ -83,7 +124,7 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
                 val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                 val error = parsed?.get("error")?.jsonPrimitive?.contentOrNull
                 val ok = parsed?.get("ok")?.jsonPrimitive?.contentOrNull
-                if (!response.isSuccessful || ok == "false") {
+                if (!response.isSuccessful || (ok == "false" && !allowPartial)) {
                     throw IOException(error ?: "HTTP ${response.code}")
                 }
                 text
