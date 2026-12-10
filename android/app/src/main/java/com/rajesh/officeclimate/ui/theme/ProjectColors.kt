@@ -1,6 +1,11 @@
 package com.rajesh.officeclimate.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import com.rajesh.oa.core.ui.theme.Amber
+import com.rajesh.oa.core.ui.theme.Blue
+import com.rajesh.oa.core.ui.theme.Cyan
+import com.rajesh.oa.core.ui.theme.Emerald
+import com.rajesh.oa.core.ui.theme.Orange
 
 val KnownProjectColors = mapOf(
     "session-manager" to Emerald,

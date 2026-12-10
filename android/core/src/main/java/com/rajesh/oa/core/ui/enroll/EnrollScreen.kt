@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.ui.settings
+package com.rajesh.oa.core.ui.enroll
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -31,15 +31,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.rajesh.officeclimate.ui.theme.Emerald
-import com.rajesh.officeclimate.ui.theme.Red
-import com.rajesh.officeclimate.ui.theme.TextSecondary
+import com.rajesh.oa.core.ui.theme.Emerald
+import com.rajesh.oa.core.ui.theme.Red
+import com.rajesh.oa.core.ui.theme.TextSecondary
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SettingsScreen(
+fun EnrollScreen(
+    title: String,
     onNavigateToDashboard: () -> Unit,
-    viewModel: SettingsViewModel = viewModel(),
+    viewModel: EnrollViewModel = viewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
     var showServerUrl by remember { mutableStateOf(false) }
@@ -60,7 +61,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
-            text = "Office",
+            text = title,
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.combinedClickable(

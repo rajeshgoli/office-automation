@@ -1,8 +1,8 @@
-package com.rajesh.officeclimate.data.repository
+package com.rajesh.oa.core.data
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import com.rajesh.officeclimate.data.remote.HttpClientFactory
+import com.rajesh.oa.core.net.HttpClientFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -123,7 +123,14 @@ class DeviceEnrollmentRepository(
         keyPairGenerator.initialize(
             KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                // DIGEST_NONE is what makes the key usable for TLS. Conscrypt
+                // hashes the handshake itself and asks the Keystore to sign
+                // the digest with "NONEwithECDSA". Without DIGEST_NONE that
+                // call fails, the client cert can't be proven, and every
+                // request dies with an SSL error after enrollment succeeds.
+                // The SHA-2 digests are for the CSR signature.
                 .setDigests(
+                    KeyProperties.DIGEST_NONE,
                     KeyProperties.DIGEST_SHA256,
                     KeyProperties.DIGEST_SHA384,
                     KeyProperties.DIGEST_SHA512,

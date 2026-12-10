@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.data.repository
+package com.rajesh.oa.core.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
@@ -7,13 +7,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.rajesh.officeclimate.util.Defaults
+import com.rajesh.oa.core.CoreDefaults
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import java.io.ByteArrayInputStream
 import java.net.URI
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import java.security.KeyFactory
 import java.security.KeyStore
+import java.security.PrivateKey
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 
@@ -33,7 +37,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val serverUrl: Flow<String> = context.dataStore.data.map { prefs ->
-        prefs[Keys.SERVER_URL] ?: Defaults.SERVER_URL
+        prefs[Keys.SERVER_URL] ?: CoreDefaults.SERVER_URL
     }
 
     val deviceCertificateAlias: Flow<String> = context.dataStore.data.map { prefs ->
@@ -172,8 +176,24 @@ class SettingsRepository(private val context: Context) {
         return alias.isNotBlank() &&
             certificateChain.isNotBlank() &&
             hasRsaDeviceCertificate(certificateChain) &&
-            (deviceKeyExists(alias) || privateKeyPkcs8.isNotBlank())
+            (deviceKeyExists(alias) || privateKeyPkcs8.isNotBlank()) &&
+            !isUnusableKeystoreEcKey(alias)
     }
+
+    // Keystore EC keys made before DIGEST_NONE was added can't sign a TLS
+    // handshake (see DeviceEnrollmentRepository.generateKeyPair). Counting one
+    // as invalid sends the app back to pairing instead of leaving it on
+    // "unavailable". RSA keys aren't checked: the oldest working phones use
+    // them.
+    private fun isUnusableKeystoreEcKey(alias: String): Boolean =
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val key = keyStore.getKey(alias, null) as? PrivateKey ?: return@runCatching false
+            if (!key.algorithm.equals("EC", ignoreCase = true)) return@runCatching false
+            val info = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                .getKeySpec(key, KeyInfo::class.java)
+            KeyProperties.DIGEST_NONE !in info.digests
+        }.getOrDefault(false)
 
     private fun hasRsaDeviceCertificate(certificateChainPem: String): Boolean =
         runCatching {

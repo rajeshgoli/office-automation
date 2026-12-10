@@ -43,17 +43,18 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rajesh.officeclimate.data.model.AppNotification
 import com.rajesh.officeclimate.data.model.ApiStatus
-import com.rajesh.officeclimate.ui.theme.Background
-import com.rajesh.officeclimate.ui.theme.Blue
-import com.rajesh.officeclimate.ui.theme.Border
-import com.rajesh.officeclimate.ui.theme.Cyan
-import com.rajesh.officeclimate.ui.theme.Emerald
-import com.rajesh.officeclimate.ui.theme.Orange
-import com.rajesh.officeclimate.ui.theme.Red
-import com.rajesh.officeclimate.ui.theme.Surface as SurfaceColor
-import com.rajesh.officeclimate.ui.theme.TextPrimary
-import com.rajesh.officeclimate.ui.theme.TextSecondary
-import com.rajesh.officeclimate.ui.theme.Yellow
+import com.rajesh.oa.core.ui.theme.Background
+import com.rajesh.oa.core.ui.update.UpdateAvailableBanner
+import com.rajesh.oa.core.ui.theme.Blue
+import com.rajesh.oa.core.ui.theme.Border
+import com.rajesh.oa.core.ui.theme.Cyan
+import com.rajesh.oa.core.ui.theme.Emerald
+import com.rajesh.oa.core.ui.theme.Orange
+import com.rajesh.oa.core.ui.theme.Red
+import com.rajesh.oa.core.ui.theme.Surface as SurfaceColor
+import com.rajesh.oa.core.ui.theme.TextPrimary
+import com.rajesh.oa.core.ui.theme.TextSecondary
+import com.rajesh.oa.core.ui.theme.Yellow
 import com.rajesh.officeclimate.util.celsiusToFahrenheit
 import kotlin.math.roundToInt
 
@@ -344,77 +345,6 @@ private fun AppNotificationBanner(
             ) {
                 TextButton(onClick = onDismiss) {
                     Text("Dismiss")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UpdateAvailableBanner(
-    versionName: String,
-    uploadedAt: String?,
-    installing: Boolean,
-    onDismiss: () -> Unit,
-    onInstall: () -> Unit,
-) {
-    val shape = RoundedCornerShape(20.dp)
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = shape,
-        color = Emerald.copy(alpha = 0.12f),
-        contentColor = TextPrimary,
-        tonalElevation = 0.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, Emerald.copy(alpha = 0.35f), shape)
-                .padding(16.dp),
-        ) {
-            Text(
-                text = "Update available",
-                style = MaterialTheme.typography.titleMedium,
-                color = TextPrimary,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = buildString {
-                    append("Version ")
-                    append(versionName)
-                    append(" is ready to install.")
-                    if (!uploadedAt.isNullOrBlank()) {
-                        append(" Uploaded ")
-                        append(uploadedAt)
-                        append(".")
-                    }
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary,
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = onDismiss, enabled = !installing) {
-                    Text("Dismiss")
-                }
-                Spacer(Modifier.width(8.dp))
-                OutlinedButton(onClick = onInstall, enabled = !installing) {
-                    if (installing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = Emerald,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Downloading...")
-                    } else {
-                        Text("Install Update")
-                    }
                 }
             }
         }

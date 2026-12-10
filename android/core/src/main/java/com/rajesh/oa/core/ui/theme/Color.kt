@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.ui.theme
+package com.rajesh.oa.core.ui.theme
 
 import androidx.compose.ui.graphics.Color
 

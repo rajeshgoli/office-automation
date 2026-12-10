@@ -30,12 +30,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rajesh.officeclimate.data.model.SessionDay
 import com.rajesh.officeclimate.data.model.SessionSummary
-import com.rajesh.officeclimate.ui.theme.Amber
-import com.rajesh.officeclimate.ui.theme.Border
-import com.rajesh.officeclimate.ui.theme.Emerald
-import com.rajesh.officeclimate.ui.theme.Surface
-import com.rajesh.officeclimate.ui.theme.TextPrimary
-import com.rajesh.officeclimate.ui.theme.TextSecondary
+import com.rajesh.oa.core.ui.theme.Amber
+import com.rajesh.oa.core.ui.theme.Border
+import com.rajesh.oa.core.ui.theme.Emerald
+import com.rajesh.oa.core.ui.theme.Surface
+import com.rajesh.oa.core.ui.theme.TextPrimary
+import com.rajesh.oa.core.ui.theme.TextSecondary
 
 const val AXIS_START_MIN = 360
 const val AXIS_END_MIN = 1320

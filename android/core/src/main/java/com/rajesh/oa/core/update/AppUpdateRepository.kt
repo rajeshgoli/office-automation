@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.data.repository
+package com.rajesh.oa.core.update
 
 import android.content.Context
 import android.content.Intent
@@ -6,19 +6,13 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
-import com.rajesh.officeclimate.BuildConfig
-import com.rajesh.officeclimate.data.model.AppArtifactMetadata
-import com.rajesh.officeclimate.data.remote.ApiService
-import com.rajesh.officeclimate.data.remote.HttpClientFactory
+import com.rajesh.oa.core.data.SettingsRepository
+import com.rajesh.oa.core.net.HttpClientFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import retrofit2.HttpException
-import retrofit2.Retrofit
-import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -32,9 +26,18 @@ data class AvailableAppUpdate(
     val sizeBytes: Long?,
 )
 
+/**
+ * Self-update from the OA server's artifact store (`/apps/<appSlug>/...`).
+ *
+ * [appSlug] is the artifact name the server publishes this app under, and
+ * [buildApkHash] is the SHA-256 baked into the build (empty means hash the
+ * installed APK instead).
+ */
 class AppUpdateRepository(
     private val context: Context,
     private val settingsRepository: SettingsRepository,
+    private val appSlug: String,
+    private val buildApkHash: String = "",
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val httpClientFactory = HttpClientFactory(settingsRepository)
@@ -79,11 +82,11 @@ class AppUpdateRepository(
     suspend fun downloadUpdate(update: AvailableAppUpdate): File = withContext(Dispatchers.IO) {
         val serverUrl = settingsRepository.serverUrl.first().trimEnd('/')
         val request = Request.Builder()
-            .url("$serverUrl/apps/office-climate/${update.artifactHash}.apk")
+            .url("$serverUrl/apps/$appSlug/${update.artifactHash}.apk")
             .build()
 
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val apkFile = File(updatesDir, "office-climate-${update.artifactHash}.apk")
+        val apkFile = File(updatesDir, "$appSlug-${update.artifactHash}.apk")
 
         httpClientFactory.create(connectTimeoutSeconds = 10, readTimeoutSeconds = 30)
             .newCall(request)
@@ -120,21 +123,27 @@ class AppUpdateRepository(
     }
 
     private suspend fun fetchMetadata(serverUrl: String): AppArtifactMetadata? = withContext(Dispatchers.IO) {
-        try {
-            apiService(serverUrl).getAppArtifactMetadata()
-        } catch (e: HttpException) {
-            if (e.code() == 404) return@withContext null
-            if (e.code() == 302 || e.code() == 401 || e.code() == 403) {
-                return@withContext null
+        val request = Request.Builder()
+            .url("$serverUrl/apps/$appSlug/meta.json")
+            .build()
+        httpClientFactory.create(connectTimeoutSeconds = 10, readTimeoutSeconds = 30)
+            .newCall(request)
+            .execute()
+            .use { response ->
+                // Nothing published yet, or the edge refused this device: no update to offer.
+                if (response.code in setOf(302, 401, 403, 404)) return@withContext null
+                if (!response.isSuccessful) {
+                    throw IOException("Update check failed: HTTP ${response.code}")
+                }
+                val body = response.body?.string() ?: return@withContext null
+                json.decodeFromString(AppArtifactMetadata.serializer(), body)
             }
-            throw e
-        }
     }
 
     private suspend fun currentBuildSha256(): String {
         cachedCurrentBuildSha256?.let { return it }
 
-        val configuredHash = BuildConfig.APK_HASH.trim().lowercase()
+        val configuredHash = buildApkHash.trim().lowercase()
         if (isValidSha256(configuredHash)) {
             cachedCurrentBuildSha256 = configuredHash
             return configuredHash
@@ -259,13 +268,4 @@ class AppUpdateRepository(
 
     private fun isValidSha256(value: String): Boolean =
         value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
-
-    private suspend fun apiService(serverUrl: String): ApiService {
-        val retrofit = Retrofit.Builder()
-            .baseUrl("$serverUrl/")
-            .client(httpClientFactory.create(connectTimeoutSeconds = 10, readTimeoutSeconds = 30))
-            .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-            .build()
-        return retrofit.create(ApiService::class.java)
-    }
 }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon layer: the house with its window cut out. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Scaled so the corners clear a circular launcher mask. -->
+    <group android:scaleX="0.78" android:scaleY="0.78" android:pivotX="54" android:pivotY="54">
+        <path
+            android:pathData="M50.6,30.9 Q54,28 57.4,30.9 L75.6,46.6 Q79,49.5 79,54 L79,74 Q79,79 74,79 L34,79 Q29,79 29,74 L29,54 Q29,49.5 32.4,46.6 Z M49,53 h10 a4,4 0 0 1 4,4 v9 a4,4 0 0 1 -4,4 h-10 a4,4 0 0 1 -4,-4 v-9 a4,4 0 0 1 4,-4 z"
+            android:fillType="evenOdd"
+            android:fillColor="#FFFFFFFF" />
+    </group>
+</vector>

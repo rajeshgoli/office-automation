@@ -9,12 +9,11 @@ import {
   renameHouseSensor,
   resumeHouseZone,
   setHouseDoorLock,
-  setHouseZoneMode,
   updateHouseZoneSettings,
 } from './api';
 
 const POLL_MS = 15_000;
-const MODES = ['off', 'heat', 'cool', 'auto'] as const;
+const MODES = ['off', 'auto', 'heat', 'cool'] as const;
 
 const toF = (c: number | null | undefined) => (c == null ? null : c * 9 / 5 + 32);
 const fmtF = (c: number | null | undefined, digits = 1) => {
@@ -30,11 +29,11 @@ const co2Color = (ppm: number | null | undefined) => {
   return 'text-red-500';
 };
 
-const modeStyle: Record<string, string> = {
-  heat: 'text-orange-300 bg-orange-500/10 border-orange-500/30',
-  cool: 'text-sky-300 bg-sky-500/10 border-sky-500/30',
-  auto: 'text-violet-300 bg-violet-500/10 border-violet-500/30',
-  off: 'text-zinc-400 bg-zinc-800/60 border-zinc-700',
+const activityStyle: Record<HouseZone['activity'], string> = {
+  heating: 'text-orange-300 bg-orange-500/10 border-orange-500/30',
+  cooling: 'text-sky-300 bg-sky-500/10 border-sky-500/30',
+  idle: 'text-zinc-300 bg-zinc-800/60 border-zinc-700',
+  off: 'text-zinc-500 bg-zinc-900/60 border-zinc-800',
 };
 
 const timeOf = (unixSeconds: number) =>
@@ -47,53 +46,27 @@ const ago = (unixSeconds: number) => {
   return `${Math.round(seconds / 3600)}h ago`;
 };
 
-interface StepperProps {
-  label: string;
-  value: number;
-  disabled: boolean;
-  onChange: (next: number) => void;
-}
-
-const Stepper: React.FC<StepperProps> = ({ label, value, disabled, onChange }) => (
-  <div className="flex items-center justify-between gap-2">
-    <span className="text-[11px] font-bold uppercase tracking-wide text-zinc-500">{label}</span>
-    <div className="flex items-center gap-1">
-      <button
-        onClick={() => onChange(value - 1)}
-        disabled={disabled}
-        className="w-7 h-7 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
-        aria-label={`Lower ${label}`}
-      >−</button>
-      <span className="w-12 text-center font-mono text-sm text-zinc-200">{value}°F</span>
-      <button
-        onClick={() => onChange(value + 1)}
-        disabled={disabled}
-        className="w-7 h-7 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
-        aria-label={`Raise ${label}`}
-      >+</button>
-    </div>
-  </div>
-);
-
 interface ZoneCardProps {
   zone: HouseZone;
   sensors: HouseSensor[];
   busy: boolean;
   controlEnabled: boolean;
-  onMode: (zone: HouseZone, mode: string, setpointC?: number) => void;
+  bandHalfWidthF: number;
+  minTargetF: number;
+  maxTargetF: number;
   onSettings: (zone: HouseZone, update: Partial<HouseZoneSettings> & { sensor_mac?: string }) => void;
   onResume: (zone: HouseZone) => void;
 }
 
-const ZoneCard: React.FC<ZoneCardProps> = ({ zone, sensors, busy, controlEnabled, onMode, onSettings, onResume }) => {
-  const [showBands, setShowBands] = useState(false);
+const ZoneCard: React.FC<ZoneCardProps> = ({
+  zone, sensors, busy, controlEnabled, bandHalfWidthF, minTargetF, maxTargetF, onSettings, onResume,
+}) => {
   const settings = zone.settings;
   const reading = zone.sensor?.reading ?? null;
   const roomTemp = reading?.temp_c ?? null;
-  const activeSetpoint = zone.mode === 'heat' ? zone.heat_setpoint_c : zone.mode === 'cool' ? zone.cool_setpoint_c : null;
   const held = zone.manual_hold_until != null;
-
-  const setBand = (key: keyof HouseZoneSettings, value: number) => onSettings(zone, { [key]: value });
+  const target = settings.target_temp_f;
+  const running = settings.mode !== 'off';
 
   return (
     <div className="rounded-3xl border border-zinc-800/60 bg-zinc-900/30 p-5 flex flex-col gap-4">
@@ -102,11 +75,10 @@ const ZoneCard: React.FC<ZoneCardProps> = ({ zone, sensors, busy, controlEnabled
           <div className="text-sm font-bold uppercase tracking-wide text-zinc-300 truncate">{zone.name}</div>
           <div className="text-[11px] text-zinc-500 mt-0.5">
             {zone.connected ? `Unit reads ${fmtF(zone.room_temp_c, 0)}F` : 'Unit offline'}
-            {activeSetpoint != null && ` · set ${fmtF(activeSetpoint, 0)}F`}
           </div>
         </div>
-        <span className={`text-[10px] font-black uppercase px-2 py-1 rounded-full border ${modeStyle[zone.mode] ?? modeStyle.off}`}>
-          {zone.mode}
+        <span className={`text-[10px] font-black uppercase px-2 py-1 rounded-full border ${activityStyle[zone.activity] ?? activityStyle.off}`}>
+          {zone.activity}
         </span>
       </div>
 
@@ -135,105 +107,71 @@ const ZoneCard: React.FC<ZoneCardProps> = ({ zone, sensors, busy, controlEnabled
         {MODES.map((mode) => (
           <button
             key={mode}
-            onClick={() => onMode(zone, mode)}
+            onClick={() => onSettings(zone, { mode })}
             disabled={busy || !zone.connected}
             className={`py-2 text-[11px] font-black uppercase rounded-lg transition-all disabled:opacity-40
-              ${zone.mode === mode ? 'bg-zinc-200 text-black' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'}`}
+              ${settings.mode === mode ? 'bg-zinc-200 text-black' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'}`}
           >
             {mode}
           </button>
         ))}
       </div>
 
-      {activeSetpoint != null && (
+      {running && (
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-bold uppercase tracking-wide text-zinc-500">Unit setpoint</span>
+          <div>
+            <div className="text-[11px] font-bold uppercase tracking-wide text-zinc-500">Set to</div>
+            <div className="text-[11px] text-zinc-600">
+              {!settings.sensor_mac
+                ? "held by the unit's own thermostat"
+                : settings.mode === 'auto'
+                  ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · cools above ${(target + bandHalfWidthF).toFixed(1)}°`
+                  : settings.mode === 'heat'
+                    ? `heats below ${(target - bandHalfWidthF).toFixed(1)}° · rests above ${(target + bandHalfWidthF).toFixed(1)}°`
+                    : `cools above ${(target + bandHalfWidthF).toFixed(1)}° · rests below ${(target - bandHalfWidthF).toFixed(1)}°`}
+            </div>
+          </div>
           <div className="flex items-center gap-1">
             <button
-              onClick={() => onMode(zone, zone.mode, activeSetpoint - 0.5)}
-              disabled={busy}
-              className="w-7 h-7 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
-              aria-label="Lower setpoint"
+              onClick={() => onSettings(zone, { target_temp_f: target - 1 })}
+              disabled={busy || target <= minTargetF}
+              className="w-8 h-8 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
+              aria-label="Lower set temperature"
             >−</button>
-            <span className="w-14 text-center font-mono text-sm text-zinc-200">{fmtF(activeSetpoint)}F</span>
+            <span className="w-14 text-center font-mono text-lg text-zinc-100">{target}°</span>
             <button
-              onClick={() => onMode(zone, zone.mode, activeSetpoint + 0.5)}
-              disabled={busy}
-              className="w-7 h-7 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
-              aria-label="Raise setpoint"
+              onClick={() => onSettings(zone, { target_temp_f: target + 1 })}
+              disabled={busy || target >= maxTargetF}
+              className="w-8 h-8 rounded-md bg-zinc-800 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40 text-sm font-bold"
+              aria-label="Raise set temperature"
             >+</button>
           </div>
         </div>
       )}
 
       <div className="rounded-2xl border border-zinc-800/70 bg-black/20 p-3 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <select
-            value={settings.sensor_mac ?? ''}
-            onChange={(event) => onSettings(zone, { sensor_mac: event.target.value })}
-            disabled={busy}
-            className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs text-zinc-300"
-            aria-label={`Monitor for ${zone.name}`}
-          >
-            <option value="">No monitor</option>
-            {sensors.map((sensor) => (
-              <option key={sensor.mac} value={sensor.mac}>
-                {sensor.name}
-                {sensor.reading?.temp_c != null ? ` (${fmtF(sensor.reading.temp_c)}F)` : ''}
-                {sensor.zone_serial && sensor.zone_serial !== zone.serial ? ' · in use' : ''}
-              </option>
-            ))}
-          </select>
-          <button
-            onClick={() => onSettings(zone, { automation_enabled: !settings.automation_enabled })}
-            disabled={busy || !settings.sensor_mac}
-            className={`shrink-0 px-3 py-1.5 text-[11px] font-black uppercase rounded-lg transition-all disabled:opacity-40
-              ${settings.automation_enabled ? 'bg-emerald-500 text-black hover:bg-emerald-400' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700'}`}
-          >
-            {settings.automation_enabled ? 'Auto on' : 'Auto off'}
-          </button>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 text-[11px]">
-          <button onClick={() => setShowBands(!showBands)} className="text-zinc-400 hover:text-zinc-200 font-bold uppercase tracking-wide">
-            Heat {settings.heat_on_temp_f}–{settings.heat_off_temp_f}°F
-            {settings.cool_enabled && ` · Cool ${settings.cool_off_temp_f}–${settings.cool_on_temp_f}°F`}
-            <span className="ml-1 text-zinc-600">{showBands ? '▲' : '▼'}</span>
-          </button>
-        </div>
-
-        {showBands && (
-          <div className="space-y-2 pt-1">
-            <Stepper label="Heat on at" value={settings.heat_on_temp_f} disabled={busy}
-              onChange={(value) => setBand('heat_on_temp_f', value)} />
-            <Stepper label="Heat off at" value={settings.heat_off_temp_f} disabled={busy}
-              onChange={(value) => setBand('heat_off_temp_f', value)} />
-            <label className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wide text-zinc-500">
-              Cooling
-              <input
-                type="checkbox"
-                checked={settings.cool_enabled}
-                disabled={busy}
-                onChange={(event) => onSettings(zone, { cool_enabled: event.target.checked })}
-                className="accent-sky-500"
-              />
-            </label>
-            {settings.cool_enabled && (
-              <>
-                <Stepper label="Cool off at" value={settings.cool_off_temp_f} disabled={busy}
-                  onChange={(value) => setBand('cool_off_temp_f', value)} />
-                <Stepper label="Cool on at" value={settings.cool_on_temp_f} disabled={busy}
-                  onChange={(value) => setBand('cool_on_temp_f', value)} />
-              </>
-            )}
-          </div>
-        )}
+        <select
+          value={settings.sensor_mac ?? ''}
+          onChange={(event) => onSettings(zone, { sensor_mac: event.target.value })}
+          disabled={busy}
+          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs text-zinc-300"
+          aria-label={`Monitor for ${zone.name}`}
+        >
+          <option value="">No monitor</option>
+          {sensors.map((sensor) => (
+            <option key={sensor.mac} value={sensor.mac}>
+              {sensor.name}
+              {sensor.reading?.temp_c != null ? ` (${fmtF(sensor.reading.temp_c)}F)` : ''}
+              {sensor.zone_serial && sensor.zone_serial !== zone.serial ? ' · in use' : ''}
+            </option>
+          ))}
+        </select>
 
         {(zone.automation_status || held) && (
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span className={held ? 'text-amber-300' : 'text-zinc-500'}>
-              {held ? `Held until ${timeOf(zone.manual_hold_until!)}` : zone.automation_status}
-              {!controlEnabled && settings.automation_enabled && !held ? ' (dry run)' : ''}
+              {held ? `Held after a Kumo-app change until ${timeOf(zone.manual_hold_until!)}` : zone.automation_status}
+              {!controlEnabled && running && !held ? ' (dry run)' : ''}
             </span>
             {held && (
               <button
@@ -452,7 +390,9 @@ const HomeDashboard: React.FC = () => {
             sensors={snapshot.sensors}
             busy={busyZone === zone.serial}
             controlEnabled={snapshot.active_control_enabled}
-            onMode={(target, mode, setpointC) => run(target, () => setHouseZoneMode(target.serial, mode, setpointC))}
+            bandHalfWidthF={snapshot.band_half_width_f}
+            minTargetF={snapshot.min_target_temp_f}
+            maxTargetF={snapshot.max_target_temp_f}
             onSettings={(target, update) => run(target, () => updateHouseZoneSettings(target.serial, update))}
             onResume={(target) => run(target, () => resumeHouseZone(target.serial))}
           />

@@ -186,6 +186,9 @@ pub struct HomeConfig {
     pub manual_hold_minutes: u64,
     /// Minimum time between two automated writes to the same zone.
     pub min_action_interval_seconds: u64,
+    /// Zone names, case-insensitive, listed first in the apps in this order.
+    /// Zones not named follow in Kumo's order.
+    pub zone_order: Vec<String>,
     pub sensors: Vec<HomeSensorConfig>,
     /// Filled from the top-level `philips_home_access:` section.
     #[serde(skip)]
@@ -206,6 +209,7 @@ impl Default for HomeConfig {
             sensor_store_interval_seconds: 60,
             manual_hold_minutes: 120,
             min_action_interval_seconds: 10 * 60,
+            zone_order: Vec::new(),
             sensors: Vec::new(),
             lock: PhilipsHomeAccessConfig::default(),
         }

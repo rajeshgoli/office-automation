@@ -7,9 +7,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.lifecycle.lifecycleScope
-import com.rajesh.officeclimate.data.repository.SettingsRepository
+import com.rajesh.oa.core.data.SettingsRepository
 import com.rajesh.officeclimate.ui.navigation.AppNavigation
-import com.rajesh.officeclimate.ui.theme.OfficeClimateTheme
+import com.rajesh.oa.core.ui.theme.OaTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -20,7 +20,7 @@ class MainActivity : ComponentActivity() {
         handleAuthIntent(intent)
         enableEdgeToEdge()
         setContent {
-            OfficeClimateTheme {
+            OaTheme {
                 AppNavigation(authCallbackCount.intValue)
             }
         }

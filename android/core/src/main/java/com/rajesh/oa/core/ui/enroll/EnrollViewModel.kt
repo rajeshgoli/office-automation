@@ -1,34 +1,34 @@
-package com.rajesh.officeclimate.ui.settings
+package com.rajesh.oa.core.ui.enroll
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.rajesh.officeclimate.data.repository.DeviceEnrollmentRepository
-import com.rajesh.officeclimate.data.repository.SettingsRepository
-import com.rajesh.officeclimate.util.Defaults
+import com.rajesh.oa.core.data.DeviceEnrollmentRepository
+import com.rajesh.oa.core.data.SettingsRepository
+import com.rajesh.oa.core.CoreDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-data class SettingsUiState(
-    val serverUrl: String = Defaults.SERVER_URL,
+data class EnrollUiState(
+    val serverUrl: String = CoreDefaults.SERVER_URL,
     val isLoggedIn: Boolean = false,
     val hasDeviceCredential: Boolean = false,
     val deviceCertificateAlias: String = "",
-    val pairingUrl: String = Defaults.DEVICE_PAIRING_URL,
+    val pairingUrl: String = CoreDefaults.DEVICE_PAIRING_URL,
     val pairingCode: String = "",
     val enrolling: Boolean = false,
     val error: String? = null,
     val enrollmentStatus: String? = null,
 )
 
-class SettingsViewModel(application: Application) : AndroidViewModel(application) {
+class EnrollViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = SettingsRepository(application)
     private val deviceEnrollmentRepository = DeviceEnrollmentRepository(settingsRepo)
 
-    private val _uiState = MutableStateFlow(SettingsUiState())
-    val uiState: StateFlow<SettingsUiState> = _uiState
+    private val _uiState = MutableStateFlow(EnrollUiState())
+    val uiState: StateFlow<EnrollUiState> = _uiState
 
     init {
         viewModelScope.launch {
@@ -39,7 +39,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 hasDeviceCredential = hasDeviceCredential,
                 isLoggedIn = hasDeviceCredential,
                 deviceCertificateAlias = settingsRepo.deviceCertificateAlias.first(),
-                pairingUrl = Defaults.DEVICE_PAIRING_URL,
+                pairingUrl = CoreDefaults.DEVICE_PAIRING_URL,
             )
         }
     }

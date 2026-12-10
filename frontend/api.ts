@@ -452,14 +452,13 @@ export interface HouseSensor {
   zone_serial: string | null;
 }
 
+export type HouseZoneMode = 'off' | 'auto' | 'heat' | 'cool';
+
 export interface HouseZoneSettings {
   sensor_mac: string | null;
-  automation_enabled: boolean;
-  heat_on_temp_f: number;
-  heat_off_temp_f: number;
-  cool_enabled: boolean;
-  cool_off_temp_f: number;
-  cool_on_temp_f: number;
+  /** What OA keeps the room at; heat and cool run around target_temp_f. */
+  mode: HouseZoneMode;
+  target_temp_f: number;
 }
 
 export interface HouseZone {
@@ -475,6 +474,7 @@ export interface HouseZone {
   sensor: HouseSensor | null;
   manual_hold_until: number | null;
   automation_status: string | null;
+  activity: 'heating' | 'cooling' | 'idle' | 'off';
 }
 
 export interface HouseAction {
@@ -498,6 +498,9 @@ export interface HouseSnapshot {
   sensor_stale_seconds: number;
   recent_actions: HouseAction[];
   default_zone_settings: HouseZoneSettings;
+  band_half_width_f: number;
+  min_target_temp_f: number;
+  max_target_temp_f: number;
   /** Absent when no front door lock is configured. */
   lock: HouseLock | null;
 }
@@ -539,10 +542,6 @@ function housePost<T>(path: string, payload: unknown = {}): Promise<T> {
 
 export function fetchHouse(): Promise<HouseSnapshot> {
   return houseRequest<HouseSnapshot>('/house');
-}
-
-export function setHouseZoneMode(serial: string, mode: string, setpoint_c?: number): Promise<{ ok: boolean }> {
-  return housePost(`/house/zones/${encodeURIComponent(serial)}/mode`, { mode, setpoint_c });
 }
 
 export function updateHouseZoneSettings(

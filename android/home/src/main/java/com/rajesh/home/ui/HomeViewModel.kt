@@ -1,0 +1,227 @@
+package com.rajesh.home.ui
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.rajesh.home.BuildConfig
+import com.rajesh.home.data.DeviceNotAuthorizedException
+import com.rajesh.home.data.HomePreferences
+import com.rajesh.home.data.HouseRepository
+import com.rajesh.home.data.HouseSnapshot
+import com.rajesh.home.data.HouseZone
+import com.rajesh.home.data.QuickOn
+import com.rajesh.home.data.RoomMode
+import com.rajesh.home.data.TempUnit
+import com.rajesh.oa.core.data.SettingsRepository
+import com.rajesh.oa.core.ui.update.AppUpdateController
+import com.rajesh.oa.core.ui.update.UpdateBannerUiState
+import com.rajesh.oa.core.update.AppUpdateRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/** A room change the server hasn't confirmed yet, shown straight away. */
+data class PendingRoom(val mode: RoomMode? = null, val targetTempF: Int? = null)
+
+class HomeViewModel(application: Application) : AndroidViewModel(application) {
+    private val settingsRepo = SettingsRepository(application)
+    private val house = HouseRepository(settingsRepo)
+    private val prefs = HomePreferences(application)
+
+    val unit: StateFlow<TempUnit> =
+        prefs.unit.stateIn(viewModelScope, SharingStarted.Eagerly, TempUnit.F)
+
+    /** This phone's own names for rooms, keyed by zone serial. */
+    val roomNames: StateFlow<Map<String, String>> =
+        prefs.roomNames.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /** What tapping a room's icon turns it on to, keyed by zone serial. */
+    val quickOn: StateFlow<Map<String, QuickOn>> =
+        prefs.quickOn.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    private val updateController = AppUpdateController(
+        AppUpdateRepository(application, settingsRepo, appSlug = APP_SLUG, buildApkHash = BuildConfig.APK_HASH),
+        viewModelScope,
+    )
+
+    private val _snapshot = MutableStateFlow<HouseSnapshot?>(null)
+    val snapshot: StateFlow<HouseSnapshot?> = _snapshot
+
+    /** Why the last refresh failed; cleared by the next good refresh. */
+    private val _loadError = MutableStateFlow<String?>(null)
+    val loadError: StateFlow<String?> = _loadError
+
+    /**
+     * Why the last command failed. Kept apart from [loadError] so the refresh
+     * that follows a command doesn't wipe it; cleared by the next command or
+     * a dismiss.
+     */
+    private val _commandError = MutableStateFlow<String?>(null)
+    val commandError: StateFlow<String?> = _commandError
+
+    private val _notEnrolled = MutableStateFlow(false)
+    val notEnrolled: StateFlow<Boolean> = _notEnrolled
+
+    /** Keyed by zone serial. */
+    private val _pending = MutableStateFlow<Map<String, PendingRoom>>(emptyMap())
+    val pending: StateFlow<Map<String, PendingRoom>> = _pending
+    private val targetJobs = mutableMapOf<String, Job>()
+
+    private val _lockBusy = MutableStateFlow(false)
+    val lockBusy: StateFlow<Boolean> = _lockBusy
+
+    val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
+
+    init {
+        updateController.refresh()
+    }
+
+    /** Refreshes every [POLL_MS] for as long as the caller (the visible screen) runs it. */
+    suspend fun pollWhileVisible() {
+        while (true) {
+            refresh()
+            delay(POLL_MS)
+        }
+    }
+
+    private suspend fun refresh() {
+        runCatching { house.snapshot() }
+            .onSuccess {
+                _snapshot.value = it
+                _loadError.value = null
+                _notEnrolled.value = false
+            }
+            .onFailure { e ->
+                Log.w(TAG, "House refresh failed", e)
+                _notEnrolled.value = e is DeviceNotAuthorizedException
+                _loadError.value = e.message ?: e::class.java.simpleName
+            }
+    }
+
+    fun setRoomMode(zone: HouseZone, mode: RoomMode) {
+        // A set temperature still waiting to be sent goes along with the mode.
+        val target = if (targetJobs.remove(zone.serial)?.also { it.cancel() } != null) {
+            _pending.value[zone.serial]?.targetTempF
+        } else {
+            null
+        }
+        _pending.update { pending ->
+            pending + (zone.serial to (pending[zone.serial] ?: PendingRoom()).copy(mode = mode))
+        }
+        sendRoom(zone, mode = mode, targetTempF = target)
+    }
+
+    /**
+     * Moves the set temperature by [delta] degrees. Taps in quick succession
+     * are sent as one change once they stop.
+     */
+    fun nudgeTarget(zone: HouseZone, delta: Int) {
+        val snapshot = _snapshot.value ?: return
+        val current = _pending.value[zone.serial]?.targetTempF ?: zone.settings.targetTempF
+        val next = (current + delta).coerceIn(snapshot.minTargetTempF, snapshot.maxTargetTempF)
+        if (next == current) return
+        _pending.update { pending ->
+            pending + (zone.serial to (pending[zone.serial] ?: PendingRoom()).copy(targetTempF = next))
+        }
+        targetJobs.remove(zone.serial)?.cancel()
+        targetJobs[zone.serial] = viewModelScope.launch {
+            delay(TARGET_DEBOUNCE_MS)
+            targetJobs.remove(zone.serial)
+            sendRoom(zone, targetTempF = next)
+        }
+    }
+
+    /** The room's one-tap setting: this phone's choice, else Auto at the room's set temperature. */
+    fun quickOnFor(zone: HouseZone): QuickOn =
+        quickOn.value[zone.serial] ?: QuickOn(RoomMode.Auto.wire, zone.settings.targetTempF)
+
+    /** One tap on a room's icon: off if it's on, else on to its one-tap setting. */
+    fun toggleRoom(zone: HouseZone) {
+        targetJobs.remove(zone.serial)?.cancel()
+        val current = _pending.value[zone.serial]?.mode ?: zone.settings.roomMode
+        if (current != RoomMode.Off) {
+            _pending.update { it + (zone.serial to PendingRoom(mode = RoomMode.Off)) }
+            sendRoom(zone, mode = RoomMode.Off)
+            return
+        }
+        val preset = quickOnFor(zone)
+        _pending.update { it + (zone.serial to PendingRoom(preset.roomMode, preset.targetTempF)) }
+        sendRoom(zone, mode = preset.roomMode, targetTempF = preset.targetTempF)
+    }
+
+    fun setUnit(unit: TempUnit) {
+        viewModelScope.launch { prefs.setUnit(unit) }
+    }
+
+    fun setRoomName(zone: HouseZone, name: String) {
+        viewModelScope.launch { prefs.setRoomName(zone.serial, name) }
+    }
+
+    fun setQuickOn(zone: HouseZone, quickOn: QuickOn) {
+        val snapshot = _snapshot.value
+        val target = if (snapshot == null) {
+            quickOn.targetTempF
+        } else {
+            quickOn.targetTempF.coerceIn(snapshot.minTargetTempF, snapshot.maxTargetTempF)
+        }
+        viewModelScope.launch { prefs.setQuickOn(zone.serial, quickOn.copy(targetTempF = target)) }
+    }
+
+    private fun sendRoom(zone: HouseZone, mode: RoomMode? = null, targetTempF: Int? = null) {
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.setRoom(zone.serial, mode = mode, targetTempF = targetTempF) }
+                .onFailure { e -> _commandError.value = "Couldn't change ${zone.name}: ${e.message}" }
+            refresh()
+            // Keep showing a set temperature still waiting to be sent.
+            if (targetJobs[zone.serial] == null) {
+                _pending.update { it - zone.serial }
+            }
+        }
+    }
+
+    fun resumeZone(zone: HouseZone) {
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.resumeZone(zone.serial) }
+                .onFailure { e -> _commandError.value = "Couldn't resume ${zone.name}: ${e.message}" }
+            refresh()
+        }
+    }
+
+    fun setDoorLock(unlock: Boolean) {
+        if (_lockBusy.value) return
+        _lockBusy.value = true
+        _commandError.value = null
+        viewModelScope.launch {
+            runCatching { house.setDoorLock(unlock) }
+                .onFailure { e ->
+                    _commandError.value = "Couldn't ${if (unlock) "unlock" else "lock"} the door: ${e.message}"
+                }
+            _lockBusy.value = false
+            refresh()
+        }
+    }
+
+    fun dismissCommandError() {
+        _commandError.value = null
+    }
+
+    fun dismissUpdateBanner() = updateController.dismiss()
+
+    fun installUpdate() = updateController.install()
+
+    fun clearUpdateError() = updateController.clearError()
+
+    private companion object {
+        const val TAG = "HomeVM"
+        const val APP_SLUG = "home"
+        const val POLL_MS = 10_000L
+        const val TARGET_DEBOUNCE_MS = 700L
+    }
+}

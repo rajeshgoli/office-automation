@@ -9,7 +9,7 @@ import com.rajesh.officeclimate.data.model.OHLCResponse
 import com.rajesh.officeclimate.data.model.OpeningsResponse
 import com.rajesh.officeclimate.data.model.TemperatureResponse
 import com.rajesh.officeclimate.data.repository.ClimateRepository
-import com.rajesh.officeclimate.data.repository.SettingsRepository
+import com.rajesh.oa.core.data.SettingsRepository
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

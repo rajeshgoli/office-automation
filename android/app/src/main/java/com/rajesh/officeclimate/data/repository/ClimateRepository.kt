@@ -1,5 +1,6 @@
 package com.rajesh.officeclimate.data.repository
 
+import com.rajesh.oa.core.data.SettingsRepository
 import android.util.Log
 import com.rajesh.officeclimate.data.model.ApiStatus
 import com.rajesh.officeclimate.data.model.DailyStatsResponse
@@ -13,7 +14,7 @@ import com.rajesh.officeclimate.data.model.SessionsResponse
 import com.rajesh.officeclimate.data.model.TemperatureBands
 import com.rajesh.officeclimate.data.model.TemperatureResponse
 import com.rajesh.officeclimate.data.remote.ApiService
-import com.rajesh.officeclimate.data.remote.HttpClientFactory
+import com.rajesh.oa.core.net.HttpClientFactory
 import com.rajesh.officeclimate.data.remote.WebSocketManager
 import com.rajesh.officeclimate.util.Defaults
 import kotlinx.coroutines.CoroutineScope

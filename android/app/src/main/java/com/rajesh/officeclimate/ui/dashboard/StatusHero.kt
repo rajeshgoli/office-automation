@@ -19,7 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rajesh.officeclimate.data.model.ApiStatus
-import com.rajesh.officeclimate.ui.theme.*
+import com.rajesh.oa.core.ui.theme.*
 import com.rajesh.officeclimate.util.Thresholds
 
 data class StatusInfo(val label: String, val color: Color)

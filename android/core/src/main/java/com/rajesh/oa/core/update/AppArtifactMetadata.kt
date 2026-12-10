@@ -1,4 +1,4 @@
-package com.rajesh.officeclimate.data.model
+package com.rajesh.oa.core.update
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
