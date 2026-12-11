@@ -24,6 +24,19 @@ use tokio::{task::JoinHandle, time};
 /// retry loop cannot reverse the door mid-travel.
 pub const MIN_COMMAND_INTERVAL: Duration = Duration::from_secs(3);
 
+/// A command that brings the door down was sent without the user having
+/// confirmed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmNeeded;
+
+impl std::fmt::Display for ConfirmNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bringing the door down needs confirm: true")
+    }
+}
+
+impl std::error::Error for ConfirmNeeded {}
+
 /// The garage door as the apps show it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct GarageDoor {
@@ -118,6 +131,13 @@ impl Garage {
         }
     }
 
+    /// The connection to the broker dropped: nothing can reach the board
+    /// until it is back, and its state is unknown meanwhile.
+    fn disconnected(&self) {
+        *self.client.lock().expect("garage lock") = None;
+        self.door.write().expect("garage lock").online = false;
+    }
+
     pub fn door(&self) -> GarageDoor {
         self.door.read().expect("garage lock").clone()
     }
@@ -135,9 +155,17 @@ impl Garage {
         }
     }
 
-    /// Applies one message the board published. Topics it does not know are
-    /// ignored.
+    /// Applies one message the board just published. Topics it does not know
+    /// are ignored.
     pub fn apply(&self, topic: &str, payload: &[u8], now: f64) {
+        self.apply_message(topic, payload, false, now);
+    }
+
+    /// Applies one message from the broker. A retained message is the
+    /// board's last word, possibly from before it went away, so only its
+    /// availability topic says whether it is up; a live state message means
+    /// it is.
+    pub fn apply_message(&self, topic: &str, payload: &[u8], retained: bool, now: f64) {
         let Some(entity) = topic
             .strip_prefix(&self.prefix)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -186,9 +214,11 @@ impl Garage {
             }
             _ => return,
         }
-        // A state message means the board is up even if its `online` came
-        // before the server subscribed.
-        door.online = true;
+        // A live state message means the board is up even if its `online`
+        // came before the server subscribed.
+        if !retained {
+            door.online = true;
+        }
         door.updated_at = Some(now);
     }
 
@@ -249,39 +279,57 @@ fn unix_now() -> f64 {
 }
 
 /// Subscribes to the board's topics on the local broker and keeps the door
-/// state current, reconnecting when the broker drops.
-pub fn start(garage: Arc<Garage>, host: &str, port: u16) -> JoinHandle<()> {
+/// state current, reconnecting when the broker drops. Each connection gets a
+/// fresh client, and commands are refused while there is none, so nothing
+/// sent during an outage is delivered when the connection comes back.
+pub fn start(
+    garage: Arc<Garage>,
+    host: &str,
+    port: u16,
+    credentials: Option<(String, String)>,
+) -> JoinHandle<()> {
     // The broker listens on every interface; connect to it locally.
     let host = match host.trim() {
         "" | "0.0.0.0" => "127.0.0.1".to_string(),
         other => other.to_string(),
     };
     tokio::spawn(async move {
-        let mut options = MqttOptions::new("office-automate-garage", (host.as_str(), port));
-        options.set_keep_alive(30);
-        let (client, mut event_loop) = AsyncClient::builder(options).capacity(20).build();
-        *garage.client.lock().expect("garage lock") = Some(client.clone());
         let filter = format!("{}/#", garage.prefix);
         loop {
-            match event_loop.poll().await {
-                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                    if let Err(error) = client.subscribe(filter.clone(), QoS::AtMostOnce).await {
-                        tracing::warn!("garage: failed to subscribe to {filter}: {error:#}");
+            let mut options = MqttOptions::new("office-automate-garage", (host.as_str(), port));
+            options.set_keep_alive(30);
+            if let Some((username, password)) = &credentials {
+                options.set_credentials(username.clone(), password.clone());
+            }
+            let (client, mut event_loop) = AsyncClient::builder(options).capacity(20).build();
+            loop {
+                match event_loop.poll().await {
+                    Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                        if let Err(error) = client.subscribe(filter.clone(), QoS::AtMostOnce).await
+                        {
+                            tracing::warn!("garage: failed to subscribe to {filter}: {error:#}");
+                        }
+                        *garage.client.lock().expect("garage lock") = Some(client.clone());
+                    }
+                    Ok(Event::Incoming(Incoming::Publish(message))) => {
+                        garage.apply_message(
+                            &String::from_utf8_lossy(&message.topic),
+                            &message.payload,
+                            message.retain,
+                            unix_now(),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("garage: MQTT connection lost: {error:#}");
+                        garage.disconnected();
+                        break;
                     }
                 }
-                Ok(Event::Incoming(Incoming::Publish(message))) => {
-                    garage.apply(
-                        &String::from_utf8_lossy(&message.topic),
-                        &message.payload,
-                        unix_now(),
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!("garage: MQTT connection lost: {error:#}");
-                    time::sleep(Duration::from_secs(5)).await;
-                }
             }
+            // Drop this client and anything still queued on it.
+            drop(event_loop);
+            time::sleep(Duration::from_secs(5)).await;
         }
     })
 }
@@ -356,6 +404,32 @@ mod tests {
                 "{action:?}: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn retained_state_does_not_bring_an_offline_board_back() {
+        let garage = Garage::new("Garage", "ratgdo/garage");
+        // On resubscribe the broker replays retained messages in any order.
+        garage.apply_message("ratgdo/garage/status", b"offline", true, 1.0);
+        garage.apply_message("ratgdo/garage/cover/door/state", b"open", true, 1.0);
+        garage.apply_message("ratgdo/garage/cover/door/position/state", b"40", true, 1.0);
+        let door = garage.door();
+        assert!(!door.online);
+        assert_eq!(door.state.as_deref(), Some("open"));
+        assert_eq!(door.position, Some(40));
+        // A live message is the board talking now.
+        garage.apply_message("ratgdo/garage/cover/door/state", b"closing", false, 2.0);
+        assert!(garage.door().online);
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_refuses_commands() {
+        let garage = Garage::new("Garage", "ratgdo/garage");
+        garage.apply("ratgdo/garage/status", b"online", 1.0);
+        garage.disconnected();
+        assert!(!garage.door().online);
+        let error = garage.command(GarageAction::Open).await.unwrap_err();
+        assert!(format!("{error:#}").contains("offline"));
     }
 
     #[test]

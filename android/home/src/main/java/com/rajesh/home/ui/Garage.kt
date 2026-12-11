@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
@@ -92,7 +94,11 @@ fun GarageSheet(
     val moving = garage.state == "opening" || garage.state == "closing"
     val canCommand = garage.online && !busy
 
-    /** Asks first for anything that brings the door down. */
+    /**
+     * Asks first for anything that brings the door down; only an answered
+     * dialog marks a command confirmed. If the door has moved up since this
+     * phone looked, the server asks for the confirmation instead.
+     */
     fun send(command: GarageCommand, lowers: Boolean) {
         if (lowers) confirm = command else onCommand(command)
     }
@@ -106,6 +112,7 @@ fun GarageSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp),
@@ -142,7 +149,7 @@ fun GarageSheet(
                         when (label) {
                             "Stop" -> onCommand(GarageCommand("stop"))
                             "Open" -> onCommand(GarageCommand("open"))
-                            else -> send(GarageCommand("close", confirm = true), lowers = true)
+                            else -> send(GarageCommand("close"), lowers = true)
                         }
                     }
                     .padding(vertical = 14.dp),
@@ -183,7 +190,7 @@ fun GarageSheet(
                             .clickable(enabled = canCommand && !selected) {
                                 target = percent.toFloat()
                                 send(
-                                    GarageCommand("position", position = percent, confirm = true),
+                                    GarageCommand("position", position = percent),
                                     lowers = current == null || percent < current,
                                 )
                             }
@@ -222,7 +229,7 @@ fun GarageSheet(
                         .background(if (changed && canCommand) HomeColors.Unlocked else HomeColors.TileRaised)
                         .clickable(enabled = changed && canCommand) {
                             send(
-                                GarageCommand("position", position = percent, confirm = true),
+                                GarageCommand("position", position = percent),
                                 lowers = current == null || percent < current,
                             )
                         }
@@ -272,34 +279,52 @@ fun GarageSheet(
     }
 
     confirm?.let { command ->
-        val where = when {
-            command.action == "close" || command.position == 0 -> "Close the ${garage.name.lowercase()}?"
-            else -> "Lower the ${garage.name.lowercase()} to ${command.position}%?"
-        }
-        AlertDialog(
-            onDismissRequest = { confirm = null },
-            containerColor = HomeColors.TileRaised,
-            title = { Text(where, color = HomeColors.Label) },
-            text = {
-                Text(
-                    "Make sure nothing is under the door. The opener still stops if its safety sensors see something.",
-                    color = HomeColors.Secondary,
-                )
+        GarageConfirmDialog(
+            garage = garage,
+            command = command,
+            onConfirm = {
+                confirm = null
+                onCommand(command.copy(confirm = true))
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirm = null
-                    onCommand(command)
-                }) { Text("Lower it", color = HomeColors.Locked, fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    confirm = null
-                    current?.let { target = it.toFloat() }
-                }) { Text("Cancel", color = HomeColors.Label) }
+            onDismiss = {
+                confirm = null
+                current?.let { target = it.toFloat() }
             },
         )
     }
+}
+
+/** Asks before [command] brings the door down. */
+@Composable
+fun GarageConfirmDialog(
+    garage: HouseGarage,
+    command: GarageCommand,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val where = when {
+        command.action == "close" || command.position == 0 -> "Close the ${garage.name.lowercase()}?"
+        else -> "Lower the ${garage.name.lowercase()} to ${command.position}%?"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = HomeColors.TileRaised,
+        title = { Text(where, color = HomeColors.Label) },
+        text = {
+            Text(
+                "Make sure nothing is under the door. The opener still stops if its safety sensors see something.",
+                color = HomeColors.Secondary,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Lower it", color = HomeColors.Locked, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = HomeColors.Label) }
+        },
+    )
 }
 
 @Composable

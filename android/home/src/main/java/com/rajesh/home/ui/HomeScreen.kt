@@ -68,6 +68,7 @@ fun HomeScreen(
     val pending by viewModel.pending.collectAsState()
     val lockBusy by viewModel.lockBusy.collectAsState()
     val garageBusy by viewModel.garageBusy.collectAsState()
+    val garageConfirm by viewModel.garageConfirm.collectAsState()
     var garageOpen by rememberSaveable { mutableStateOf(false) }
     val updateBanner by viewModel.updateBannerState.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
@@ -390,6 +391,15 @@ fun HomeScreen(
                 busy = garageBusy,
                 onCommand = viewModel::garage,
                 onDismiss = { garageOpen = false },
+            )
+        }
+        val pendingGarage = garageConfirm
+        if (garage != null && pendingGarage != null) {
+            GarageConfirmDialog(
+                garage = garage,
+                command = pendingGarage,
+                onConfirm = { viewModel.confirmGarage(approved = true) },
+                onDismiss = { viewModel.confirmGarage(approved = false) },
             )
         }
 

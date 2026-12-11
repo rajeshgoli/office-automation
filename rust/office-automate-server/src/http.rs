@@ -47,7 +47,7 @@ use crate::{
     config::AppConfig,
     db,
     erv::{ERV_MANUAL_OVERRIDE_SECONDS, ErvFanSpeed, ErvSpeedWriter, ErvState, build_erv_writer},
-    garage::GarageAction,
+    garage::{ConfirmNeeded, GarageAction},
     home::HomeState,
     hvac::{
         HvacControlMode, HvacModeCommand, HvacModeWriter, HvacRuntimeSnapshot, HvacState,
@@ -618,9 +618,14 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     let _door_lock_task = crate::home::start_door_lock_poll(app_state.home.clone());
     let _pollen_task = crate::home::start_pollen_poll(app_state.home.clone());
     let _plug_task = crate::home::start_plug_poll(app_state.home.clone());
-    let _garage_task = app_state
-        .home
-        .start_garage(&config.runtime.mqtt_host, config.runtime.mqtt_port);
+    let _garage_task = app_state.home.start_garage(
+        &config.runtime.mqtt_host,
+        config.runtime.mqtt_port,
+        mqtt::qingping_mqtt_credentials(&config.qingping).unwrap_or_else(|error| {
+            tracing::warn!("garage: ignoring MQTT credentials: {error:#}");
+            None
+        }),
+    );
     let yolink_hvac_trigger: yolink::DeviceIngressHook = Arc::new({
         let app_state = app_state.clone();
         let runtime_handle = runtime_handle.clone();
@@ -2334,17 +2339,18 @@ async fn house_garage(
             "action must be open, close, stop, position (with position), light or lock_remotes (with on)",
         );
     };
-    if state.home.garage_lowers_door(action) && !payload.confirm {
-        return house_error(
-            StatusCode::BAD_REQUEST,
-            "bringing the door down needs confirm: true",
-        );
-    }
     let requested_by = user
         .map(|Extension(user)| user.email)
         .unwrap_or_else(|| "unknown".to_string());
-    match state.home.command_garage(action, &requested_by).await {
+    match state
+        .home
+        .command_garage(action, payload.confirm, &requested_by)
+        .await
+    {
         Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) if error.downcast_ref::<ConfirmNeeded>().is_some() => {
+            house_error(StatusCode::BAD_REQUEST, format!("{error:#}"))
+        }
         Err(error) => {
             tracing::warn!("garage command failed: {error:#}");
             house_error(StatusCode::CONFLICT, format!("{error:#}"))

@@ -18,6 +18,7 @@ import com.rajesh.home.data.NearbyDevice
 import com.rajesh.home.data.NotifyCategory
 import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
+import com.rajesh.home.data.GarageConfirmNeededException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
@@ -89,6 +90,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _garageBusy = MutableStateFlow(false)
     val garageBusy: StateFlow<Boolean> = _garageBusy
+    private val _garageConfirm = MutableStateFlow<GarageCommand?>(null)
+    /** A command the server says lowers the door, waiting for the user to confirm it. */
+    val garageConfirm: StateFlow<GarageCommand?> = _garageConfirm
     /** Garage commands still sending; only touched on the main thread. */
     private var garageSending = 0
     private var garageFollow: Job? = null
@@ -305,6 +309,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 true
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: GarageConfirmNeededException) {
+                _garageConfirm.value = command
+                false
             } catch (e: Exception) {
                 _commandError.value = "Couldn't reach the garage: ${e.message}"
                 false
@@ -315,6 +322,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             refresh()
             if (sent) followGarage()
         }
+    }
+
+    /** Answers the confirmation the server asked for. */
+    fun confirmGarage(approved: Boolean) {
+        val command = _garageConfirm.value ?: return
+        _garageConfirm.value = null
+        if (approved) garage(command.copy(confirm = true))
     }
 
     /** The door takes about 15 seconds; show it moving. */

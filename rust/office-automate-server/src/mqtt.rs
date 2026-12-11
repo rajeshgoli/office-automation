@@ -494,7 +494,9 @@ fn qingping_mqtt_auth(qingping: &QingpingConfig) -> Result<Option<HashMap<String
     }
 }
 
-fn qingping_mqtt_credentials(qingping: &QingpingConfig) -> Result<Option<(String, String)>> {
+pub(crate) fn qingping_mqtt_credentials(
+    qingping: &QingpingConfig,
+) -> Result<Option<(String, String)>> {
     match (
         qingping.mqtt_username.as_deref().map(str::trim),
         qingping.mqtt_password.as_deref().map(str::trim),

@@ -35,7 +35,7 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 use crate::{
     config::{AppConfig, HomeConfig, HomeSceneRoomConfig, MitsubishiConfig},
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
-    garage::{Garage, GarageAction, GarageDoor},
+    garage::{ConfirmNeeded, Garage, GarageAction, GarageDoor},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
     hubspace::{HubspaceClient, Plug},
     hvac::{
@@ -1276,30 +1276,44 @@ impl HomeState {
         self.garage.is_some()
     }
 
-    /// Whether `action` brings the garage door down, so it needs a confirm.
-    pub fn garage_lowers_door(&self, action: GarageAction) -> bool {
-        self.garage
-            .as_ref()
-            .is_some_and(|garage| garage.lowers_door(action))
-    }
-
     /// Listens to the garage door's board, when one is configured.
-    pub fn start_garage(&self, mqtt_host: &str, mqtt_port: u16) -> Option<JoinHandle<()>> {
+    pub fn start_garage(
+        &self,
+        mqtt_host: &str,
+        mqtt_port: u16,
+        credentials: Option<(String, String)>,
+    ) -> Option<JoinHandle<()>> {
         let garage = self.garage.clone()?;
         if !self.enabled() {
             return None;
         }
-        Some(crate::garage::start(garage, mqtt_host, mqtt_port))
+        Some(crate::garage::start(
+            garage,
+            mqtt_host,
+            mqtt_port,
+            credentials,
+        ))
     }
 
     /// Opens, closes or stops the garage door from the apps. Never called by
-    /// automation. Every command is logged, sent or not.
-    pub async fn command_garage(&self, action: GarageAction, requested_by: &str) -> Result<()> {
+    /// automation. Anything that brings the door down is refused (with
+    /// `ConfirmNeeded`) unless the user `confirmed` it. Every command is
+    /// logged, sent or not.
+    pub async fn command_garage(
+        &self,
+        action: GarageAction,
+        confirmed: bool,
+        requested_by: &str,
+    ) -> Result<()> {
         let garage = self
             .garage
             .clone()
             .ok_or_else(|| anyhow!("no garage door is configured"))?;
-        let result = garage.command(action).await;
+        let result = if garage.lowers_door(action) && !confirmed {
+            Err(anyhow::Error::new(ConfirmNeeded))
+        } else {
+            garage.command(action).await
+        };
         let name = garage.door().name;
         let row = HomeActionRow {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
