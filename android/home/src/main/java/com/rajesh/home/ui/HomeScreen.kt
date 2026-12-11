@@ -67,6 +67,9 @@ fun HomeScreen(
     val notEnrolled by viewModel.notEnrolled.collectAsState()
     val pending by viewModel.pending.collectAsState()
     val lockBusy by viewModel.lockBusy.collectAsState()
+    val garageBusy by viewModel.garageBusy.collectAsState()
+    val garageConfirm by viewModel.garageConfirm.collectAsState()
+    var garageOpen by rememberSaveable { mutableStateOf(false) }
     val updateBanner by viewModel.updateBannerState.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
     val sceneBusy by viewModel.sceneBusy.collectAsState()
@@ -254,6 +257,17 @@ fun HomeScreen(
                 }
             }
 
+            current.garage?.let { garage ->
+                fullWidth("garage") {
+                    GarageTile(
+                        garage = garage,
+                        busy = garageBusy,
+                        onCommand = viewModel::setGarage,
+                        onOpen = { garageOpen = true },
+                    )
+                }
+            }
+
             current.scenes.forEach { scene ->
                 val wide = current.scenes.size % 2 == 1 && scene == current.scenes.last()
                 item(key = "scene-${scene.id}", span = { GridItemSpan(if (wide) maxLineSpan else 1) }) {
@@ -367,6 +381,25 @@ fun HomeScreen(
                 onRetry = viewModel::refreshNightlight,
                 onChoose = viewModel::chooseNightlight,
                 onDismiss = { nightlightOpen = false },
+            )
+        }
+
+        val garage = current?.garage
+        if (garage != null && garageOpen) {
+            GarageSheet(
+                garage = garage,
+                busy = garageBusy,
+                onCommand = viewModel::garage,
+                onDismiss = { garageOpen = false },
+            )
+        }
+        val pendingGarage = garageConfirm
+        if (garage != null && pendingGarage != null) {
+            GarageConfirmDialog(
+                garage = garage,
+                command = pendingGarage,
+                onConfirm = { viewModel.confirmGarage(approved = true) },
+                onDismiss = { viewModel.confirmGarage(approved = false) },
             )
         }
 

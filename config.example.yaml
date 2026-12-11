@@ -198,3 +198,12 @@ telemetry:
 # pollen_airquality_weather:
 #   api_key: "..."
 #   lat_long: '0.0, 0.0'           # "latitude, longitude", as Google Maps copies it
+
+# Garage door through a ratgdo board on the opener (Security+ 2.0), flashed
+# with the ratgdo project's ESPHome config plus an `mqtt:` block pointing at
+# this server's broker. Set to that block's topic_prefix to show the door in
+# the Home app. Closing always needs a confirm; nothing closes it automatically.
+# home:
+#   garage:
+#     topic_prefix: "ratgdo/garage"
+#     name: "Garage"

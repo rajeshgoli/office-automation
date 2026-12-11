@@ -24,6 +24,9 @@ import java.net.URLEncoder
 class DeviceNotAuthorizedException(code: Int) :
     IOException("This phone isn't enrolled with the server (HTTP $code)")
 
+/** The server would not bring the garage door down without the user confirming it. */
+class GarageConfirmNeededException(message: String) : IOException(message)
+
 /** Client for the OA server's `/house` API. */
 class HouseRepository(private val settingsRepository: SettingsRepository) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
@@ -81,6 +84,31 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
                 put("confirm", unlock)
             },
         )
+    }
+
+    /**
+     * [action] is open, close, stop, position (with [position]), light or lock_remotes (with [on]).
+     * [confirm] says the user agreed to bring the door down; the server refuses that without it.
+     */
+    suspend fun garage(action: String, position: Int? = null, on: Boolean? = null, confirm: Boolean = false) {
+        try {
+            post(
+                "house/garage",
+                buildJsonObject {
+                    put("action", action)
+                    position?.let { put("position", it) }
+                    on?.let { put("on", it) }
+                    put("confirm", confirm)
+                },
+            )
+        } catch (e: DeviceNotAuthorizedException) {
+            throw e
+        } catch (e: IOException) {
+            // The door is higher than this phone last saw it, so the move
+            // lowers it after all.
+            if (e.message?.contains("needs confirm") == true) throw GarageConfirmNeededException(e.message!!)
+            throw e
+        }
     }
 
     suspend fun setPlug(id: String, on: Boolean) {

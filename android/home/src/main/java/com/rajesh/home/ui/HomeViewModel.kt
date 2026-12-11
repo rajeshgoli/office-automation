@@ -18,6 +18,7 @@ import com.rajesh.home.data.NearbyDevice
 import com.rajesh.home.data.NotifyCategory
 import com.rajesh.home.data.ZoneHistory
 import com.rajesh.home.data.DeviceNotAuthorizedException
+import com.rajesh.home.data.GarageConfirmNeededException
 import com.rajesh.home.data.HomePreferences
 import com.rajesh.home.data.HouseRepository
 import com.rajesh.home.data.HouseSnapshot
@@ -86,6 +87,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _lockBusy = MutableStateFlow(false)
     val lockBusy: StateFlow<Boolean> = _lockBusy
+
+    private val _garageBusy = MutableStateFlow(false)
+    val garageBusy: StateFlow<Boolean> = _garageBusy
+    private val _garageConfirm = MutableStateFlow<GarageCommand?>(null)
+    /** A command the server says lowers the door, waiting for the user to confirm it. */
+    val garageConfirm: StateFlow<GarageCommand?> = _garageConfirm
+    /** Garage commands still sending; only touched on the main thread. */
+    private var garageSending = 0
+    private var garageFollow: Job? = null
 
     val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
@@ -276,6 +286,59 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             _lockBusy.value = false
             refresh()
+        }
+    }
+
+    /** Opens, closes or stops the garage door from its tile; closing was confirmed there. */
+    fun setGarage(action: String) = garage(GarageCommand(action, confirm = action == "close"))
+
+    /**
+     * Sends one garage command, then follows the door while it moves. Open
+     * and stop always go out, even over a command still sending: they are
+     * how a close that looks wrong gets stopped or reversed.
+     */
+    fun garage(command: GarageCommand) {
+        val urgent = command.action == "open" || command.action == "stop"
+        if (garageSending > 0 && !urgent) return
+        garageSending++
+        _garageBusy.value = true
+        _commandError.value = null
+        viewModelScope.launch {
+            val sent = try {
+                house.garage(command.action, command.position, command.on, command.confirm)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GarageConfirmNeededException) {
+                _garageConfirm.value = command
+                false
+            } catch (e: Exception) {
+                _commandError.value = "Couldn't reach the garage: ${e.message}"
+                false
+            } finally {
+                garageSending--
+                _garageBusy.value = garageSending > 0
+            }
+            refresh()
+            if (sent) followGarage()
+        }
+    }
+
+    /** Answers the confirmation the server asked for. */
+    fun confirmGarage(approved: Boolean) {
+        val command = _garageConfirm.value ?: return
+        _garageConfirm.value = null
+        if (approved) garage(command.copy(confirm = true))
+    }
+
+    /** The door takes about 15 seconds; show it moving. */
+    private fun followGarage() {
+        garageFollow?.cancel()
+        garageFollow = viewModelScope.launch {
+            repeat(GARAGE_FOLLOW_STEPS) {
+                delay(GARAGE_FOLLOW_MS)
+                refresh()
+            }
         }
     }
 
@@ -498,6 +561,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val TAG = "HomeVM"
         const val APP_SLUG = "home"
         const val POLL_MS = 10_000L
+        const val GARAGE_FOLLOW_MS = 2_000L
+        const val GARAGE_FOLLOW_STEPS = 12
         const val TARGET_DEBOUNCE_MS = 700L
         const val NIGHTLIGHT_DEBOUNCE_MS = 400L
     }

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Air
 import androidx.compose.material.icons.rounded.Grain
+import androidx.compose.material.icons.rounded.Garage
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rajesh.home.data.HouseGarage
 import com.rajesh.home.data.HouseLock
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
@@ -283,6 +285,104 @@ fun LockTile(lock: HouseLock, busy: Boolean, onCommand: (unlock: Boolean) -> Uni
             },
             dismissButton = {
                 TextButton(onClick = { confirmUnlock = false }) { Text("Cancel", color = HomeColors.Label) }
+            },
+        )
+    }
+}
+
+// --- Garage --------------------------------------------------------------------
+
+@Composable
+fun GarageTile(garage: HouseGarage, busy: Boolean, onCommand: (action: String) -> Unit, onOpen: () -> Unit) {
+    var confirmClose by remember { mutableStateOf(false) }
+    val state = garage.state.takeIf { garage.online }
+    val status = when {
+        busy -> "Sending…"
+        !garage.online -> "Not responding"
+        state == "open" -> garage.position?.takeIf { it in 1..99 }?.let { "Open $it%" } ?: "Open"
+        state == "closed" -> "Closed"
+        state == "opening" -> "Opening…"
+        state == "closing" -> "Closing…"
+        state == "stopped" -> garage.position?.let { "Stopped, $it% open" } ?: "Stopped"
+        else -> "Checking…"
+    }
+    val open = state != null && state != "closed"
+    val onLight = open
+
+    Tile(
+        modifier = Modifier.fillMaxWidth(),
+        color = if (open) HomeColors.TileActive else HomeColors.Tile,
+        onClick = onOpen,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                icon = Icons.Rounded.Garage,
+                tint = Color.White,
+                background = when {
+                    state == null -> HomeColors.TileRaised
+                    open -> HomeColors.Unlocked
+                    else -> HomeColors.Locked
+                },
+                size = 44.dp,
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    garage.name,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (onLight) HomeColors.LabelDark else HomeColors.Label,
+                )
+                Text(
+                    status,
+                    fontSize = 14.sp,
+                    color = if (onLight) HomeColors.SecondaryDark else HomeColors.Secondary,
+                )
+                if (garage.online && garage.obstruction == true) {
+                    Text("Something is in the door's way", fontSize = 13.sp, color = HomeColors.Alert)
+                }
+            }
+            // Stop and open stay on hand while the door moves, even while
+            // another command is sending, so a close can be undone at once.
+            when {
+                state == "closing" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillAction("Open", background = HomeColors.Unlocked, color = Color.White) { onCommand("open") }
+                    PillAction("Stop", background = HomeColors.Alert, color = Color.White) { onCommand("stop") }
+                }
+                state == "opening" ->
+                    PillAction("Stop", background = HomeColors.Alert, color = Color.White) { onCommand("stop") }
+                busy -> CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp,
+                    color = if (onLight) HomeColors.LabelDark else HomeColors.Label,
+                )
+                state == "closed" || state == "stopped" ->
+                    PillAction("Open", background = HomeColors.TileRaised, color = HomeColors.Label) { onCommand("open") }
+                state == "open" ->
+                    PillAction("Close", background = HomeColors.Locked, color = Color.White) { confirmClose = true }
+            }
+        }
+    }
+
+    if (confirmClose) {
+        AlertDialog(
+            onDismissRequest = { confirmClose = false },
+            containerColor = HomeColors.TileRaised,
+            title = { Text("Close the ${garage.name.lowercase()}?", color = HomeColors.Label) },
+            text = {
+                Text(
+                    "Make sure nothing is under the door. The opener still stops if its safety sensors see something.",
+                    color = HomeColors.Secondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClose = false
+                    onCommand("close")
+                }) { Text("Close", color = HomeColors.Locked, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClose = false }) { Text("Cancel", color = HomeColors.Label) }
             },
         )
     }
