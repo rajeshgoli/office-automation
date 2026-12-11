@@ -667,11 +667,7 @@ impl HomeState {
     pub fn apply_reading(&self, reading: &QingpingReading) {
         let now = unix_now();
         let mac = normalize_device_mac(&reading.mac_hint);
-        // A batch upload's sample can be many minutes old; staleness is
-        // judged from when it was measured, not when it arrived.
-        let sampled_at = payload_sample_timestamp(&reading.raw_data)
-            .map(|timestamp| (timestamp as f64).min(now))
-            .unwrap_or(now);
+        let sampled_at = sample_time(payload_sample_timestamp(&reading.raw_data), now);
         if self
             .read()
             .sensors
@@ -2105,6 +2101,21 @@ pub fn home_sensor_macs(config: &HomeConfig) -> Vec<String> {
     macs.sort();
     macs.dedup();
     macs
+}
+
+/// Before 2024-01-01: a monitor whose clock reset (after a reboot it can
+/// stamp samples just after the Unix epoch until it learns the time).
+const EARLIEST_SAMPLE_TIME: i64 = 1_704_067_200;
+
+/// When a monitor's sample was measured. A batch upload's sample can be many
+/// minutes old, so staleness is judged from the sample's own time, not when
+/// it arrived; but a sample from an unset clock is dated by its arrival, or
+/// the monitor would look offline while it reports every minute.
+fn sample_time(sample_timestamp: Option<i64>, now: f64) -> f64 {
+    match sample_timestamp {
+        Some(timestamp) if timestamp >= EARLIEST_SAMPLE_TIME => (timestamp as f64).min(now),
+        _ => now,
+    }
 }
 
 /// Fetches today's pollen every `home.pollen.refresh_minutes`.
@@ -3591,5 +3602,16 @@ mod tests {
         assert!(zone.connected);
         assert_eq!(zone.room_temp_c, Some(21.0));
         assert_eq!(zone.heat_setpoint_c, Some(20.0));
+    }
+    #[test]
+    fn a_sample_from_an_unset_clock_is_dated_by_its_arrival() {
+        let now = 1_796_960_000.0;
+        // Just after the epoch: the monitor's clock reset.
+        assert_eq!(sample_time(Some(4_764), now), now);
+        // A batch sample ten minutes old keeps its own time.
+        assert_eq!(sample_time(Some(1_796_959_400), now), 1_796_959_400.0);
+        // A clock ahead of ours is clamped; no timestamp means now.
+        assert_eq!(sample_time(Some(1_796_960_600), now), now);
+        assert_eq!(sample_time(None, now), now);
     }
 }

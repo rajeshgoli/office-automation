@@ -1603,10 +1603,7 @@ mod tests {
         for value in ["51.5", "north, west", "151.5, -0.1", "51.5, -200.1"] {
             assert!(parse_lat_long(value).is_err(), "{value}");
         }
-        assert_eq!(
-            parse_lat_long(" 51.5 ,-0.1 ").expect("parse"),
-            (51.5, -0.1)
-        );
+        assert_eq!(parse_lat_long(" 51.5 ,-0.1 ").expect("parse"), (51.5, -0.1));
     }
 
     use super::*;
