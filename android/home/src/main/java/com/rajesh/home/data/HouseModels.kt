@@ -17,6 +17,8 @@ data class HouseSnapshot(
     @SerialName("max_target_temp_f") val maxTargetTempF: Int = 85,
     /** Absent when no front door lock is configured. */
     val lock: HouseLock? = null,
+    /** Absent when no garage door is configured. */
+    val garage: HouseGarage? = null,
     /** One-tap scenes such as Goodnight. */
     val scenes: List<HouseScene> = emptyList(),
     /** Rooms turned on or off together, such as Bedrooms. */
@@ -241,6 +243,21 @@ data class HouseZone(
     val temperatureC: Double?
         get() = reading?.tempC ?: roomTempC
 }
+
+@Serializable
+data class HouseGarage(
+    val name: String = "Garage",
+    /** The ratgdo board is connected. */
+    val online: Boolean = false,
+    /** open, closed, opening, closing or stopped; null until the board reports. */
+    val state: String? = null,
+    /** 0 (closed) to 100 (open). */
+    val position: Int? = null,
+    /** Something is breaking the opener's safety beam. */
+    val obstruction: Boolean? = null,
+    val light: Boolean? = null,
+    @SerialName("updated_at") val updatedAt: Double? = null,
+)
 
 @Serializable
 data class HouseLock(

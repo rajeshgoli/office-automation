@@ -9,6 +9,7 @@ pub mod db;
 pub mod device;
 pub mod edge;
 pub mod erv;
+pub mod garage;
 pub mod home;
 pub mod home_alerts;
 pub mod http;

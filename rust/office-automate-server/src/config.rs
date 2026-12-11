@@ -204,6 +204,33 @@ pub struct HomeConfig {
     /// Filled from the top-level `hubspace:` section.
     #[serde(skip)]
     pub hubspace: HubspaceConfig,
+    pub garage: HomeGarageConfig,
+}
+
+/// The garage door, through a ratgdo board running ESPHome with MQTT to the
+/// OA broker. Off until `topic_prefix` is set.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HomeGarageConfig {
+    /// The board's ESPHome `mqtt.topic_prefix`, e.g. `ratgdo/garage`.
+    pub topic_prefix: String,
+    /// What the apps call it.
+    pub name: String,
+}
+
+impl Default for HomeGarageConfig {
+    fn default() -> Self {
+        Self {
+            topic_prefix: String::new(),
+            name: "Garage".to_string(),
+        }
+    }
+}
+
+impl HomeGarageConfig {
+    pub fn enabled(&self) -> bool {
+        !self.topic_prefix.trim().is_empty()
+    }
 }
 
 /// Rooms turned on or off together from one tile in the apps.
@@ -348,6 +375,7 @@ impl Default for HomeConfig {
             pollen: HomePollenConfig::default(),
             lock: PhilipsHomeAccessConfig::default(),
             hubspace: HubspaceConfig::default(),
+            garage: HomeGarageConfig::default(),
         }
     }
 }

@@ -47,6 +47,7 @@ use crate::{
     config::AppConfig,
     db,
     erv::{ERV_MANUAL_OVERRIDE_SECONDS, ErvFanSpeed, ErvSpeedWriter, ErvState, build_erv_writer},
+    garage::GarageAction,
     home::HomeState,
     hvac::{
         HvacControlMode, HvacModeCommand, HvacModeWriter, HvacRuntimeSnapshot, HvacState,
@@ -449,6 +450,7 @@ fn router_from_state(state: AppState) -> Router {
         .route("/house/scenes/{id}", post(house_scene))
         .route("/house/hearts", post(house_hearts))
         .route("/house/plugs/{id}", post(house_plug))
+        .route("/house/garage", post(house_garage))
         .route("/house/routines", post(house_routines))
         .route("/house/routines/pause", post(house_routines_pause))
         .route("/house/zones/{serial}/history", get(house_zone_history))
@@ -616,6 +618,9 @@ pub async fn serve(config: AppConfig) -> Result<()> {
     let _door_lock_task = crate::home::start_door_lock_poll(app_state.home.clone());
     let _pollen_task = crate::home::start_pollen_poll(app_state.home.clone());
     let _plug_task = crate::home::start_plug_poll(app_state.home.clone());
+    let _garage_task = app_state
+        .home
+        .start_garage(&config.runtime.mqtt_host, config.runtime.mqtt_port);
     let yolink_hvac_trigger: yolink::DeviceIngressHook = Arc::new({
         let app_state = app_state.clone();
         let runtime_handle = runtime_handle.clone();
@@ -2282,6 +2287,46 @@ async fn house_door_lock(
         Err(error) => {
             tracing::warn!("front door lock command failed: {error:#}");
             house_error(StatusCode::BAD_GATEWAY, format!("{error:#}"))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HouseGaragePayload {
+    action: String,
+    /// Closing must be confirmed explicitly; a bare request is refused.
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn house_garage(
+    State(state): State<AppState>,
+    user: Option<Extension<AuthenticatedUser>>,
+    Json(payload): Json<HouseGaragePayload>,
+) -> Response {
+    if !state.home.enabled() {
+        return house_disabled();
+    }
+    if !state.home.has_garage() {
+        return house_error(StatusCode::NOT_FOUND, "no garage door is configured");
+    }
+    let Some(action) = GarageAction::parse(&payload.action) else {
+        return house_error(
+            StatusCode::BAD_REQUEST,
+            "action must be open, close or stop",
+        );
+    };
+    if action == GarageAction::Close && !payload.confirm {
+        return house_error(StatusCode::BAD_REQUEST, "close needs confirm: true");
+    }
+    let requested_by = user
+        .map(|Extension(user)| user.email)
+        .unwrap_or_else(|| "unknown".to_string());
+    match state.home.command_garage(action, &requested_by).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => {
+            tracing::warn!("garage command failed: {error:#}");
+            house_error(StatusCode::CONFLICT, format!("{error:#}"))
         }
     }
 }

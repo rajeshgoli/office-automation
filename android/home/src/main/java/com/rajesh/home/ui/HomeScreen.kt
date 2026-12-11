@@ -67,6 +67,7 @@ fun HomeScreen(
     val notEnrolled by viewModel.notEnrolled.collectAsState()
     val pending by viewModel.pending.collectAsState()
     val lockBusy by viewModel.lockBusy.collectAsState()
+    val garageBusy by viewModel.garageBusy.collectAsState()
     val updateBanner by viewModel.updateBannerState.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
     val sceneBusy by viewModel.sceneBusy.collectAsState()
@@ -251,6 +252,12 @@ fun HomeScreen(
             current.lock?.let { lock ->
                 fullWidth("lock") {
                     LockTile(lock = lock, busy = lockBusy, onCommand = viewModel::setDoorLock)
+                }
+            }
+
+            current.garage?.let { garage ->
+                fullWidth("garage") {
+                    GarageTile(garage = garage, busy = garageBusy, onCommand = viewModel::setGarage)
                 }
             }
 

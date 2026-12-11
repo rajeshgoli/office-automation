@@ -83,6 +83,17 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         )
     }
 
+    /** [action] is open, close or stop; closing is always sent confirmed, after the app asked. */
+    suspend fun setGarage(action: String) {
+        post(
+            "house/garage",
+            buildJsonObject {
+                put("action", action)
+                put("confirm", action == "close")
+            },
+        )
+    }
+
     suspend fun setPlug(id: String, on: Boolean) {
         post("house/plugs/${encode(id)}", buildJsonObject { put("on", on) })
     }

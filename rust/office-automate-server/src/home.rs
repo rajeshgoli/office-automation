@@ -35,6 +35,7 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time};
 use crate::{
     config::{AppConfig, HomeConfig, HomeSceneRoomConfig, MitsubishiConfig},
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
+    garage::{Garage, GarageAction, GarageDoor},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
     hubspace::{HubspaceClient, Plug},
     hvac::{
@@ -537,6 +538,8 @@ pub struct HomeState {
     door_lock_commands: Arc<AsyncMutex<()>>,
     /// Smart plugs, when `hubspace` is configured.
     plugs: Option<Arc<HubspaceClient>>,
+    /// The garage door, when `home.garage.topic_prefix` is set.
+    garage: Option<Arc<Garage>>,
     /// Unix seconds the server started; a monitor never heard from counts as
     /// silent since then.
     started_at: f64,
@@ -592,6 +595,8 @@ pub struct HomeSnapshot {
     /// Smart plugs; empty when none are configured or before the first poll.
     pub plugs: Vec<Plug>,
     pub plugs_error: Option<String>,
+    /// The garage door; absent when none is configured.
+    pub garage: Option<GarageDoor>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -644,6 +649,12 @@ impl HomeState {
             door_lock: door_lock_client(&config.home),
             door_lock_commands: Arc::new(AsyncMutex::new(())),
             plugs: plugs_client(&config.home),
+            garage: config.home.garage.enabled().then(|| {
+                Arc::new(Garage::new(
+                    &config.home.garage.name,
+                    &config.home.garage.topic_prefix,
+                ))
+            }),
             started_at: unix_now(),
         }
     }
@@ -821,6 +832,7 @@ impl HomeState {
             routines_paused_until: inner.settings.routines_paused_until.clone(),
             plugs: inner.plugs.clone(),
             plugs_error: inner.plugs_error.clone(),
+            garage: self.garage.as_ref().map(|garage| garage.door()),
         }
     }
 
@@ -1258,6 +1270,53 @@ impl HomeState {
                 inner.plugs_error = Some(format!("{error:#}"));
             }
         }
+    }
+
+    pub fn has_garage(&self) -> bool {
+        self.garage.is_some()
+    }
+
+    /// Listens to the garage door's board, when one is configured.
+    pub fn start_garage(&self, mqtt_host: &str, mqtt_port: u16) -> Option<JoinHandle<()>> {
+        let garage = self.garage.clone()?;
+        if !self.enabled() {
+            return None;
+        }
+        Some(crate::garage::start(garage, mqtt_host, mqtt_port))
+    }
+
+    /// Opens, closes or stops the garage door from the apps. Never called by
+    /// automation. Every command is logged, sent or not.
+    pub async fn command_garage(&self, action: GarageAction, requested_by: &str) -> Result<()> {
+        let garage = self
+            .garage
+            .clone()
+            .ok_or_else(|| anyhow!("no garage door is configured"))?;
+        let result = garage.command(action).await;
+        let name = garage.door().name;
+        let row = HomeActionRow {
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            zone_serial: "garage".to_string(),
+            zone_name: Some(name.clone()),
+            action: if result.is_ok() {
+                format!("garage {}", action.as_str())
+            } else {
+                format!("garage {} refused", action.as_str())
+            },
+            setpoint_c: None,
+            temp_c: None,
+            source: "manual".to_string(),
+            reason: Some(match &result {
+                Ok(()) => format!("Home tab ({requested_by})"),
+                Err(error) => format!("Home tab ({requested_by}): {error:#}"),
+            }),
+        };
+        if let Err(error) = db::insert_home_action(&self.database_path, &row) {
+            tracing::warn!("failed to log garage command: {error:#}");
+        }
+        result?;
+        tracing::info!("garage {name}: {} by {requested_by}", action.as_str());
+        Ok(())
     }
 
     /// Turns a plug on or off from the apps. Never called by automation.
@@ -3438,6 +3497,7 @@ mod tests {
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: None,
             plugs: None,
+            garage: None,
             door_lock_commands: Arc::new(AsyncMutex::new(())),
             started_at: 0.0,
         };

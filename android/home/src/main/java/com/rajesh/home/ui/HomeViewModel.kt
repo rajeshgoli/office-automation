@@ -87,6 +87,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _lockBusy = MutableStateFlow(false)
     val lockBusy: StateFlow<Boolean> = _lockBusy
 
+    private val _garageBusy = MutableStateFlow(false)
+    val garageBusy: StateFlow<Boolean> = _garageBusy
+
     val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
     /** Notification categories this phone has turned off. */
@@ -276,6 +279,27 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             _lockBusy.value = false
             refresh()
+        }
+    }
+
+    /** Opens, closes or stops the garage door, then follows it while it moves. */
+    fun setGarage(action: String) {
+        if (_garageBusy.value) return
+        _garageBusy.value = true
+        _commandError.value = null
+        viewModelScope.launch {
+            val sent = runCatching { house.setGarage(action) }
+                .onFailure { e -> _commandError.value = "Couldn't $action the garage: ${e.message}" }
+                .isSuccess
+            _garageBusy.value = false
+            refresh()
+            if (sent) {
+                // The door takes about 15 seconds; show it moving.
+                repeat(GARAGE_FOLLOW_STEPS) {
+                    delay(GARAGE_FOLLOW_MS)
+                    refresh()
+                }
+            }
         }
     }
 
@@ -498,6 +522,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         const val TAG = "HomeVM"
         const val APP_SLUG = "home"
         const val POLL_MS = 10_000L
+        const val GARAGE_FOLLOW_MS = 2_000L
+        const val GARAGE_FOLLOW_STEPS = 12
         const val TARGET_DEBOUNCE_MS = 700L
         const val NIGHTLIGHT_DEBOUNCE_MS = 400L
     }

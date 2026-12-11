@@ -255,6 +255,7 @@ fn router_from_state(state: EdgeState) -> Router {
         .route("/house/scenes/{id}", post(forward_post))
         .route("/house/hearts", post(forward_post))
         .route("/house/plugs/{id}", post(forward_post))
+        .route("/house/garage", post(forward_post))
         .route("/house/routines", post(forward_post))
         .route("/house/routines/pause", post(forward_post))
         .route("/house/zones/{serial}/history", get(forward_get))
@@ -788,6 +789,7 @@ fn is_house_control_route(path: &str) -> bool {
         }
         ["", "house", "sensors", mac] => plain(mac),
         ["", "house", "lock"]
+        | ["", "house", "garage"]
         | ["", "house", "hearts"]
         | ["", "house", "routines"]
         | ["", "house", "routines", "pause"] => true,
@@ -1368,6 +1370,8 @@ qingping:
             "/house/zones/SERIAL123/settings"
         ));
         assert!(is_allowed_controller_route(&Method::POST, "/house/lock"));
+        assert!(is_allowed_controller_route(&Method::POST, "/house/garage"));
+        assert!(!is_allowed_controller_route(&Method::GET, "/house/garage"));
         assert!(is_allowed_controller_route(
             &Method::POST,
             "/house/plugs/abc123"
