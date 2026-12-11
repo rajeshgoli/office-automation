@@ -328,7 +328,10 @@ mod tests {
         assert!(garage.command(GarageAction::Open).await.is_err());
         let error = garage.command(GarageAction::Close).await.unwrap_err();
         assert!(format!("{error:#}").contains("wait a moment"));
-        let error = garage.command(GarageAction::Position(20)).await.unwrap_err();
+        let error = garage
+            .command(GarageAction::Position(20))
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("wait a moment"));
     }
 
