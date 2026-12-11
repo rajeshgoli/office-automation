@@ -282,14 +282,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Opens, closes or stops the garage door, then follows it while it moves. */
-    fun setGarage(action: String) {
+    /** Opens, closes or stops the garage door from its tile; closing was confirmed there. */
+    fun setGarage(action: String) = garage(GarageCommand(action, confirm = action == "close"))
+
+    /** Sends one garage command, then follows the door while it moves. */
+    fun garage(command: GarageCommand) {
         if (_garageBusy.value) return
         _garageBusy.value = true
         _commandError.value = null
         viewModelScope.launch {
-            val sent = runCatching { house.setGarage(action) }
-                .onFailure { e -> _commandError.value = "Couldn't $action the garage: ${e.message}" }
+            val sent = runCatching {
+                house.garage(command.action, command.position, command.on, command.confirm)
+            }
+                .onFailure { e -> _commandError.value = "Couldn't reach the garage: ${e.message}" }
                 .isSuccess
             _garageBusy.value = false
             refresh()

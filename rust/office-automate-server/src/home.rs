@@ -1276,6 +1276,13 @@ impl HomeState {
         self.garage.is_some()
     }
 
+    /// Whether `action` brings the garage door down, so it needs a confirm.
+    pub fn garage_lowers_door(&self, action: GarageAction) -> bool {
+        self.garage
+            .as_ref()
+            .is_some_and(|garage| garage.lowers_door(action))
+    }
+
     /// Listens to the garage door's board, when one is configured.
     pub fn start_garage(&self, mqtt_host: &str, mqtt_port: u16) -> Option<JoinHandle<()>> {
         let garage = self.garage.clone()?;
@@ -1299,9 +1306,9 @@ impl HomeState {
             zone_serial: "garage".to_string(),
             zone_name: Some(name.clone()),
             action: if result.is_ok() {
-                format!("garage {}", action.as_str())
+                format!("garage {}", action.describe())
             } else {
-                format!("garage {} refused", action.as_str())
+                format!("garage {} refused", action.describe())
             },
             setpoint_c: None,
             temp_c: None,
@@ -1315,7 +1322,7 @@ impl HomeState {
             tracing::warn!("failed to log garage command: {error:#}");
         }
         result?;
-        tracing::info!("garage {name}: {} by {requested_by}", action.as_str());
+        tracing::info!("garage {name}: {} by {requested_by}", action.describe());
         Ok(())
     }
 

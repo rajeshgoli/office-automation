@@ -293,13 +293,13 @@ fun LockTile(lock: HouseLock, busy: Boolean, onCommand: (unlock: Boolean) -> Uni
 // --- Garage --------------------------------------------------------------------
 
 @Composable
-fun GarageTile(garage: HouseGarage, busy: Boolean, onCommand: (action: String) -> Unit) {
+fun GarageTile(garage: HouseGarage, busy: Boolean, onCommand: (action: String) -> Unit, onOpen: () -> Unit) {
     var confirmClose by remember { mutableStateOf(false) }
     val state = garage.state.takeIf { garage.online }
     val status = when {
         busy -> "Sending…"
         !garage.online -> "Not responding"
-        state == "open" -> "Open"
+        state == "open" -> garage.position?.takeIf { it in 1..99 }?.let { "Open $it%" } ?: "Open"
         state == "closed" -> "Closed"
         state == "opening" -> "Opening…"
         state == "closing" -> "Closing…"
@@ -312,6 +312,7 @@ fun GarageTile(garage: HouseGarage, busy: Boolean, onCommand: (action: String) -
     Tile(
         modifier = Modifier.fillMaxWidth(),
         color = if (open) HomeColors.TileActive else HomeColors.Tile,
+        onClick = onOpen,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconBadge(

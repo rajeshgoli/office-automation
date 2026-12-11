@@ -68,6 +68,7 @@ fun HomeScreen(
     val pending by viewModel.pending.collectAsState()
     val lockBusy by viewModel.lockBusy.collectAsState()
     val garageBusy by viewModel.garageBusy.collectAsState()
+    var garageOpen by rememberSaveable { mutableStateOf(false) }
     val updateBanner by viewModel.updateBannerState.collectAsState()
     val roomNames by viewModel.roomNames.collectAsState()
     val sceneBusy by viewModel.sceneBusy.collectAsState()
@@ -257,7 +258,12 @@ fun HomeScreen(
 
             current.garage?.let { garage ->
                 fullWidth("garage") {
-                    GarageTile(garage = garage, busy = garageBusy, onCommand = viewModel::setGarage)
+                    GarageTile(
+                        garage = garage,
+                        busy = garageBusy,
+                        onCommand = viewModel::setGarage,
+                        onOpen = { garageOpen = true },
+                    )
                 }
             }
 
@@ -374,6 +380,16 @@ fun HomeScreen(
                 onRetry = viewModel::refreshNightlight,
                 onChoose = viewModel::chooseNightlight,
                 onDismiss = { nightlightOpen = false },
+            )
+        }
+
+        val garage = current?.garage
+        if (garage != null && garageOpen) {
+            GarageSheet(
+                garage = garage,
+                busy = garageBusy,
+                onCommand = viewModel::garage,
+                onDismiss = { garageOpen = false },
             )
         }
 

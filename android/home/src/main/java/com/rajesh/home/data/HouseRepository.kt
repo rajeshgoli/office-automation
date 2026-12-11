@@ -83,13 +83,18 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         )
     }
 
-    /** [action] is open, close or stop; closing is always sent confirmed, after the app asked. */
-    suspend fun setGarage(action: String) {
+    /**
+     * [action] is open, close, stop, position (with [position]), light or lock_remotes (with [on]).
+     * [confirm] says the user agreed to bring the door down; the server refuses that without it.
+     */
+    suspend fun garage(action: String, position: Int? = null, on: Boolean? = null, confirm: Boolean = false) {
         post(
             "house/garage",
             buildJsonObject {
                 put("action", action)
-                put("confirm", action == "close")
+                position?.let { put("position", it) }
+                on?.let { put("on", it) }
+                put("confirm", confirm)
             },
         )
     }

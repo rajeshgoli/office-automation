@@ -2293,10 +2293,28 @@ async fn house_door_lock(
 
 #[derive(Debug, Deserialize)]
 struct HouseGaragePayload {
+    /// open, close, stop, position, light or lock_remotes.
     action: String,
-    /// Closing must be confirmed explicitly; a bare request is refused.
+    /// For `position`: 0 (closed) to 100 (open).
+    position: Option<i64>,
+    /// For `light` and `lock_remotes`.
+    on: Option<bool>,
+    /// Anything that brings the door down must be confirmed explicitly; a
+    /// bare request is refused.
     #[serde(default)]
     confirm: bool,
+}
+
+fn garage_action(payload: &HouseGaragePayload) -> Option<GarageAction> {
+    Some(match payload.action.as_str() {
+        "open" => GarageAction::Open,
+        "close" => GarageAction::Close,
+        "stop" => GarageAction::Stop,
+        "position" => GarageAction::Position(payload.position?),
+        "light" => GarageAction::Light(payload.on?),
+        "lock_remotes" => GarageAction::LockRemotes(payload.on?),
+        _ => return None,
+    })
 }
 
 async fn house_garage(
@@ -2310,14 +2328,17 @@ async fn house_garage(
     if !state.home.has_garage() {
         return house_error(StatusCode::NOT_FOUND, "no garage door is configured");
     }
-    let Some(action) = GarageAction::parse(&payload.action) else {
+    let Some(action) = garage_action(&payload) else {
         return house_error(
             StatusCode::BAD_REQUEST,
-            "action must be open, close or stop",
+            "action must be open, close, stop, position (with position), light or lock_remotes (with on)",
         );
     };
-    if action == GarageAction::Close && !payload.confirm {
-        return house_error(StatusCode::BAD_REQUEST, "close needs confirm: true");
+    if state.home.garage_lowers_door(action) && !payload.confirm {
+        return house_error(
+            StatusCode::BAD_REQUEST,
+            "bringing the door down needs confirm: true",
+        );
     }
     let requested_by = user
         .map(|Extension(user)| user.email)

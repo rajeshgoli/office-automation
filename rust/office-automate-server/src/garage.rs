@@ -34,11 +34,22 @@ pub struct GarageDoor {
     /// `open`, `closed`, `opening`, `closing` or `stopped`; absent until the
     /// board reports.
     pub state: Option<String>,
+    /// Unix seconds `state` last changed, since the server started.
+    pub state_changed_at: Option<f64>,
     /// 0 (closed) to 100 (open).
     pub position: Option<i64>,
     /// Something is breaking the opener's safety beam.
     pub obstruction: Option<bool>,
     pub light: Option<bool>,
+    /// The opener's motion sensor (in its wall button) sees someone.
+    pub motion: Option<bool>,
+    /// The opener ignores its wireless remotes (car buttons, keypad).
+    pub remotes_locked: Option<bool>,
+    /// Times the door has opened, as the opener counts it.
+    pub openings: Option<i64>,
+    /// How long a full open and close take, as the board measured them.
+    pub opening_seconds: Option<f64>,
+    pub closing_seconds: Option<f64>,
     /// Unix seconds of the last state the board sent.
     pub updated_at: Option<f64>,
 }
@@ -48,31 +59,41 @@ pub enum GarageAction {
     Open,
     Close,
     Stop,
+    /// Move the door to this percentage open, 0 to 100.
+    Position(i64),
+    Light(bool),
+    LockRemotes(bool),
 }
 
 impl GarageAction {
-    pub fn parse(action: &str) -> Option<Self> {
-        match action {
-            "open" => Some(Self::Open),
-            "close" => Some(Self::Close),
-            "stop" => Some(Self::Stop),
-            _ => None,
+    /// What the command log calls it.
+    pub fn describe(self) -> String {
+        match self {
+            Self::Open => "open".to_string(),
+            Self::Close => "close".to_string(),
+            Self::Stop => "stop".to_string(),
+            Self::Position(percent) => format!("open to {percent}%"),
+            Self::Light(on) => format!("light {}", if on { "on" } else { "off" }),
+            Self::LockRemotes(true) => "lock remotes".to_string(),
+            Self::LockRemotes(false) => "unlock remotes".to_string(),
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    /// The ESPHome entity topic (under the prefix) and payload.
+    fn message(self) -> (&'static str, String) {
         match self {
-            Self::Open => "open",
-            Self::Close => "close",
-            Self::Stop => "stop",
-        }
-    }
-
-    fn payload(self) -> &'static str {
-        match self {
-            Self::Open => "OPEN",
-            Self::Close => "CLOSE",
-            Self::Stop => "STOP",
+            Self::Open => ("cover/door/command", "OPEN".to_string()),
+            Self::Close => ("cover/door/command", "CLOSE".to_string()),
+            Self::Stop => ("cover/door/command", "STOP".to_string()),
+            Self::Position(percent) => ("cover/door/position/command", percent.to_string()),
+            Self::Light(on) => (
+                "light/light/command",
+                format!(r#"{{"state":"{}"}}"#, if on { "ON" } else { "OFF" }),
+            ),
+            Self::LockRemotes(locked) => (
+                "lock/lock_remotes/command",
+                if locked { "LOCK" } else { "UNLOCK" }.to_string(),
+            ),
         }
     }
 }
@@ -101,8 +122,17 @@ impl Garage {
         self.door.read().expect("garage lock").clone()
     }
 
-    fn command_topic(&self) -> String {
-        format!("{}/cover/door/command", self.prefix)
+    /// Whether `action` brings the door down, so the apps must have asked
+    /// first: closing, or moving to a position below where it is (or from
+    /// an unknown position).
+    pub fn lowers_door(&self, action: GarageAction) -> bool {
+        match action {
+            GarageAction::Close => true,
+            GarageAction::Position(percent) => {
+                self.door().position.is_none_or(|current| percent < current)
+            }
+            _ => false,
+        }
     }
 
     /// Applies one message the board published. Topics it does not know are
@@ -122,11 +152,33 @@ impl Garage {
                 door.online = text == "online";
                 return;
             }
-            "cover/door/state" => door.state = Some(text.to_ascii_lowercase()),
+            "cover/door/state" => {
+                let state = text.to_ascii_lowercase();
+                if door.state.as_deref() != Some(state.as_str()) {
+                    // The first state after a restart is not a change.
+                    if door.state.is_some() {
+                        door.state_changed_at = Some(now);
+                    }
+                    door.state = Some(state);
+                }
+            }
             "cover/door/position/state" => {
                 door.position = text.parse::<f64>().ok().map(|value| value.round() as i64);
             }
             "binary_sensor/obstruction/state" => door.obstruction = on_off(text),
+            "binary_sensor/motion/state" => door.motion = on_off(text),
+            "lock/lock_remotes/state" => {
+                door.remotes_locked = match text {
+                    "LOCKED" => Some(true),
+                    "UNLOCKED" => Some(false),
+                    _ => None,
+                };
+            }
+            "sensor/openings/state" => {
+                door.openings = text.parse::<f64>().ok().map(|value| value.round() as i64);
+            }
+            "number/opening_duration/state" => door.opening_seconds = text.parse().ok(),
+            "number/closing_duration/state" => door.closing_seconds = text.parse().ok(),
             "light/light/state" => {
                 door.light = serde_json::from_str::<Value>(text)
                     .ok()
@@ -144,6 +196,11 @@ impl Garage {
     /// `MIN_COMMAND_INTERVAL` after the last, and any while the board is
     /// offline.
     pub async fn command(&self, action: GarageAction) -> Result<()> {
+        if let GarageAction::Position(percent) = action
+            && !(0..=100).contains(&percent)
+        {
+            bail!("the door's position must be 0 to 100");
+        }
         if !self.door().online {
             bail!("the garage door controller is offline");
         }
@@ -160,12 +217,13 @@ impl Garage {
             .expect("garage lock")
             .clone()
             .ok_or_else(|| anyhow!("not connected to the MQTT broker yet"))?;
+        let (entity, payload) = action.message();
         client
             .publish(
-                self.command_topic(),
+                format!("{}/{entity}", self.prefix),
                 QoS::AtLeastOnce,
                 false,
-                action.payload(),
+                payload,
             )
             .await
             .context("failed to send the garage command")
@@ -270,9 +328,58 @@ mod tests {
     }
 
     #[test]
-    fn parses_actions() {
-        assert_eq!(GarageAction::parse("close"), Some(GarageAction::Close));
-        assert_eq!(GarageAction::parse("toggle"), None);
-        assert_eq!(GarageAction::Close.payload(), "CLOSE");
+    fn commands_map_to_esphome_topics() {
+        assert_eq!(
+            GarageAction::Close.message(),
+            ("cover/door/command", "CLOSE".to_string())
+        );
+        assert_eq!(
+            GarageAction::Position(40).message(),
+            ("cover/door/position/command", "40".to_string())
+        );
+        assert_eq!(
+            GarageAction::Light(true).message(),
+            ("light/light/command", r#"{"state":"ON"}"#.to_string())
+        );
+        assert_eq!(
+            GarageAction::LockRemotes(true).message(),
+            ("lock/lock_remotes/command", "LOCK".to_string())
+        );
+    }
+
+    #[test]
+    fn lowering_the_door_is_closing_or_moving_down() {
+        let garage = Garage::new("Garage", "ratgdo/garage");
+        assert!(garage.lowers_door(GarageAction::Close));
+        // Position unknown: assume it might go down.
+        assert!(garage.lowers_door(GarageAction::Position(50)));
+        garage.apply("ratgdo/garage/cover/door/position/state", b"30", 1.0);
+        assert!(garage.lowers_door(GarageAction::Position(10)));
+        assert!(!garage.lowers_door(GarageAction::Position(60)));
+        assert!(!garage.lowers_door(GarageAction::Open));
+        assert!(!garage.lowers_door(GarageAction::Light(false)));
+    }
+
+    #[test]
+    fn notes_when_the_state_changes_and_reads_the_details() {
+        let garage = Garage::new("Garage", "ratgdo/garage");
+        garage.apply("ratgdo/garage/cover/door/state", b"closed", 1.0);
+        assert_eq!(garage.door().state_changed_at, None);
+        garage.apply("ratgdo/garage/cover/door/state", b"closed", 2.0);
+        garage.apply("ratgdo/garage/cover/door/state", b"opening", 3.0);
+        assert_eq!(garage.door().state_changed_at, Some(3.0));
+        garage.apply("ratgdo/garage/lock/lock_remotes/state", b"UNLOCKED", 4.0);
+        garage.apply("ratgdo/garage/sensor/openings/state", b"16848", 4.0);
+        garage.apply(
+            "ratgdo/garage/number/opening_duration/state",
+            b"13.200000",
+            4.0,
+        );
+        garage.apply("ratgdo/garage/binary_sensor/motion/state", b"ON", 4.0);
+        let door = garage.door();
+        assert_eq!(door.remotes_locked, Some(false));
+        assert_eq!(door.openings, Some(16848));
+        assert_eq!(door.opening_seconds, Some(13.2));
+        assert_eq!(door.motion, Some(true));
     }
 }
