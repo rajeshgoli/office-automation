@@ -342,14 +342,20 @@ fun GarageTile(garage: HouseGarage, busy: Boolean, onCommand: (action: String) -
                     Text("Something is in the door's way", fontSize = 13.sp, color = HomeColors.Alert)
                 }
             }
+            // Stop and open stay on hand while the door moves, even while
+            // another command is sending, so a close can be undone at once.
             when {
+                state == "closing" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillAction("Open", background = HomeColors.Unlocked, color = Color.White) { onCommand("open") }
+                    PillAction("Stop", background = HomeColors.Alert, color = Color.White) { onCommand("stop") }
+                }
+                state == "opening" ->
+                    PillAction("Stop", background = HomeColors.Alert, color = Color.White) { onCommand("stop") }
                 busy -> CircularProgressIndicator(
                     modifier = Modifier.size(22.dp),
                     strokeWidth = 2.dp,
                     color = if (onLight) HomeColors.LabelDark else HomeColors.Label,
                 )
-                state == "opening" || state == "closing" ->
-                    PillAction("Stop", background = HomeColors.Alert, color = Color.White) { onCommand("stop") }
                 state == "closed" || state == "stopped" ->
                     PillAction("Open", background = HomeColors.TileRaised, color = HomeColors.Label) { onCommand("open") }
                 state == "open" ->

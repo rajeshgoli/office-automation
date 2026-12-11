@@ -89,6 +89,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _garageBusy = MutableStateFlow(false)
     val garageBusy: StateFlow<Boolean> = _garageBusy
+    /** Garage commands still sending; only touched on the main thread. */
+    private var garageSending = 0
+    private var garageFollow: Job? = null
 
     val updateBannerState: StateFlow<UpdateBannerUiState> = updateController.state
 
@@ -285,25 +288,42 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     /** Opens, closes or stops the garage door from its tile; closing was confirmed there. */
     fun setGarage(action: String) = garage(GarageCommand(action, confirm = action == "close"))
 
-    /** Sends one garage command, then follows the door while it moves. */
+    /**
+     * Sends one garage command, then follows the door while it moves. Open
+     * and stop always go out, even over a command still sending: they are
+     * how a close that looks wrong gets stopped or reversed.
+     */
     fun garage(command: GarageCommand) {
-        if (_garageBusy.value) return
+        val urgent = command.action == "open" || command.action == "stop"
+        if (garageSending > 0 && !urgent) return
+        garageSending++
         _garageBusy.value = true
         _commandError.value = null
         viewModelScope.launch {
-            val sent = runCatching {
+            val sent = try {
                 house.garage(command.action, command.position, command.on, command.confirm)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _commandError.value = "Couldn't reach the garage: ${e.message}"
+                false
+            } finally {
+                garageSending--
+                _garageBusy.value = garageSending > 0
             }
-                .onFailure { e -> _commandError.value = "Couldn't reach the garage: ${e.message}" }
-                .isSuccess
-            _garageBusy.value = false
             refresh()
-            if (sent) {
-                // The door takes about 15 seconds; show it moving.
-                repeat(GARAGE_FOLLOW_STEPS) {
-                    delay(GARAGE_FOLLOW_MS)
-                    refresh()
-                }
+            if (sent) followGarage()
+        }
+    }
+
+    /** The door takes about 15 seconds; show it moving. */
+    private fun followGarage() {
+        garageFollow?.cancel()
+        garageFollow = viewModelScope.launch {
+            repeat(GARAGE_FOLLOW_STEPS) {
+                delay(GARAGE_FOLLOW_MS)
+                refresh()
             }
         }
     }

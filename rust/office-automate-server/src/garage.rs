@@ -192,9 +192,11 @@ impl Garage {
         door.updated_at = Some(now);
     }
 
-    /// Sends a command to the opener. Refuses one sooner than
-    /// `MIN_COMMAND_INTERVAL` after the last, and any while the board is
-    /// offline.
+    /// Sends a command to the opener. Refuses any while the board is
+    /// offline, and one that brings the door down sooner than
+    /// `MIN_COMMAND_INTERVAL` after the last command (a double tap). Open,
+    /// stop and raising the door always go through, so the door can be
+    /// stopped or reversed the moment a close looks wrong.
     pub async fn command(&self, action: GarageAction) -> Result<()> {
         if let GarageAction::Position(percent) = action
             && !(0..=100).contains(&percent)
@@ -204,9 +206,10 @@ impl Garage {
         if !self.door().online {
             bail!("the garage door controller is offline");
         }
+        let lowers = self.lowers_door(action);
         {
             let mut last = self.last_command.lock().expect("garage lock");
-            if last.is_some_and(|at| at.elapsed() < MIN_COMMAND_INTERVAL) {
+            if lowers && last.is_some_and(|at| at.elapsed() < MIN_COMMAND_INTERVAL) {
                 bail!("wait a moment before sending the garage another command");
             }
             *last = Some(Instant::now());
@@ -325,6 +328,31 @@ mod tests {
         assert!(garage.command(GarageAction::Open).await.is_err());
         let error = garage.command(GarageAction::Close).await.unwrap_err();
         assert!(format!("{error:#}").contains("wait a moment"));
+        let error = garage.command(GarageAction::Position(20)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("wait a moment"));
+    }
+
+    #[tokio::test]
+    async fn open_and_stop_are_never_held_back() {
+        let garage = Garage::new("Garage", "ratgdo/garage");
+        garage.apply("ratgdo/garage/status", b"online", 1.0);
+        garage.apply("ratgdo/garage/cover/door/position/state", b"60", 1.0);
+        // A close goes out (refused here only for want of a broker client)...
+        let _ = garage.command(GarageAction::Close).await;
+        // ...and an emergency open, stop or raise right after is not
+        // refused for being too soon.
+        for action in [
+            GarageAction::Open,
+            GarageAction::Stop,
+            GarageAction::Position(80),
+            GarageAction::Light(true),
+        ] {
+            let error = garage.command(action).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not connected"),
+                "{action:?}: {error:#}"
+            );
+        }
     }
 
     #[test]

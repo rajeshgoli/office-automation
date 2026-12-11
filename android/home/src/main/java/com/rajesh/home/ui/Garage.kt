@@ -131,12 +131,14 @@ fun GarageSheet(
                 garage.state == "closed" -> "Open" to HomeColors.Unlocked
                 else -> "Close" to HomeColors.Locked
             }
+            // Stop and open never wait on a command still sending.
+            val mainEnabled = if (label == "Close") canCommand else garage.online
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (canCommand) color else HomeColors.TileRaised)
-                    .clickable(enabled = canCommand) {
+                    .background(if (mainEnabled) color else HomeColors.TileRaised)
+                    .clickable(enabled = mainEnabled) {
                         when (label) {
                             "Stop" -> onCommand(GarageCommand("stop"))
                             "Open" -> onCommand(GarageCommand("open"))
@@ -147,6 +149,21 @@ fun GarageSheet(
                 horizontalArrangement = Arrangement.Center,
             ) {
                 Text(label, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+            }
+            if (garage.state == "closing") {
+                // Reverse straight away, without stopping first.
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (garage.online) HomeColors.Unlocked else HomeColors.TileRaised)
+                        .clickable(enabled = garage.online) { onCommand(GarageCommand("open")) }
+                        .padding(vertical = 14.dp),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text("Open instead", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                }
             }
 
             Spacer(Modifier.height(22.dp))
