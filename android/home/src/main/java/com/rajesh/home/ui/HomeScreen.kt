@@ -66,7 +66,7 @@ fun HomeScreen(
     val commandError by viewModel.commandError.collectAsState()
     val notEnrolled by viewModel.notEnrolled.collectAsState()
     val pending by viewModel.pending.collectAsState()
-    val lockBusy by viewModel.lockBusy.collectAsState()
+    val lockSending by viewModel.lockSending.collectAsState()
     val garageBusy by viewModel.garageBusy.collectAsState()
     val garageConfirm by viewModel.garageConfirm.collectAsState()
     var garageOpen by rememberSaveable { mutableStateOf(false) }
@@ -253,7 +253,7 @@ fun HomeScreen(
 
             current.lock?.let { lock ->
                 fullWidth("lock") {
-                    LockTile(lock = lock, busy = lockBusy, onCommand = viewModel::setDoorLock)
+                    LockTile(lock = lock, sending = lockSending, onCommand = viewModel::setDoorLock)
                 }
             }
 
@@ -348,6 +348,9 @@ fun HomeScreen(
                 minTargetF = current.minTargetTempF,
                 maxTargetF = current.maxTargetTempF,
                 direction = current.direction,
+                warmUpFirstF = warmUpFirstTarget(current, targetOf(open)),
+                busy = open.serial in pending,
+                onWarmUp = { on -> viewModel.setWarmUp(open, on) },
                 onMode = { mode -> viewModel.setRoomMode(open, mode) },
                 onNudge = { delta -> viewModel.nudgeTarget(open, delta) },
                 onResume = { viewModel.resumeZone(open) },

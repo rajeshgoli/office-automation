@@ -85,8 +85,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     val pending: StateFlow<Map<String, PendingRoom>> = _pending
     private val targetJobs = mutableMapOf<String, Job>()
 
-    private val _lockBusy = MutableStateFlow(false)
-    val lockBusy: StateFlow<Boolean> = _lockBusy
+    private val _lockSending = MutableStateFlow<Boolean?>(null)
+    /** The state a front door command on its way asks for: true locks; null when none is. */
+    val lockSending: StateFlow<Boolean?> = _lockSending
 
     private val _garageBusy = MutableStateFlow(false)
     val garageBusy: StateFlow<Boolean> = _garageBusy
@@ -253,10 +254,22 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefs.setQuickOn(zone.serial, quickOn.copy(targetTempF = target)) }
     }
 
-    private fun sendRoom(zone: HouseZone, mode: RoomMode? = null, targetTempF: Int? = null) {
+    /** Warms the room up, or goes straight to its set temperature. */
+    fun setWarmUp(zone: HouseZone, on: Boolean) {
+        _pending.update { it + (zone.serial to (it[zone.serial] ?: PendingRoom())) }
+        // A room set by hand is taken over as it is now, not as it was saved.
+        sendRoom(zone, mode = zone.effectiveMode.takeIf { zone.pausedByKumo }, warmUp = on)
+    }
+
+    private fun sendRoom(
+        zone: HouseZone,
+        mode: RoomMode? = null,
+        targetTempF: Int? = null,
+        warmUp: Boolean? = null,
+    ) {
         _commandError.value = null
         viewModelScope.launch {
-            runCatching { house.setRoom(zone.serial, mode = mode, targetTempF = targetTempF) }
+            runCatching { house.setRoom(zone.serial, mode, targetTempF, warmUp) }
                 .onFailure { e -> _commandError.value = "Couldn't change ${zone.name}: ${e.message}" }
             refresh()
             // Keep showing a set temperature still waiting to be sent.
@@ -276,16 +289,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setDoorLock(unlock: Boolean) {
-        if (_lockBusy.value) return
-        _lockBusy.value = true
+        if (_lockSending.value != null) return
+        _lockSending.value = !unlock
         _commandError.value = null
         viewModelScope.launch {
             runCatching { house.setDoorLock(unlock) }
                 .onFailure { e ->
                     _commandError.value = "Couldn't ${if (unlock) "unlock" else "lock"} the door: ${e.message}"
                 }
-            _lockBusy.value = false
+            // Keep "Locking…" up until the new state is in hand.
             refresh()
+            _lockSending.value = null
         }
     }
 

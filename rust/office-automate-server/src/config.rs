@@ -281,6 +281,8 @@ pub struct HomeSceneRoomConfig {
     pub mode: String,
     /// Leave out to keep the room's current set temperature.
     pub target_temp_f: Option<i64>,
+    /// Run the room warmer first, then ease down to its set temperature.
+    pub warm_up: bool,
 }
 
 /// When the house raises an alert for the phones to notify on.

@@ -734,7 +734,8 @@ async fn run_smoke(config: &AppConfig, target: Option<SmokeTarget>) -> Result<()
             SmokeTarget::HomeZones => {
                 let zones =
                     hvac::read_kumo_site_zones(&config.mitsubishi, &config.home.kumo_site_name)
-                        .await?;
+                        .await?
+                        .zones;
                 println!("Kumo house zones OK: {}", zones.len());
                 for zone in zones.iter().filter_map(home::parse_home_zone) {
                     println!(

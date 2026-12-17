@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -922,13 +922,78 @@ fn kumo_headers() -> header::HeaderMap {
     headers
 }
 
-/// Raw zone objects of the named Kumo site. Shares the process-wide token
+/// The zones of a Kumo site, each with its unit's live state.
+#[derive(Debug, Default)]
+pub(crate) struct KumoSiteZones {
+    pub zones: Vec<Value>,
+    /// Device serials whose own state could not be read: their zone holds
+    /// only what the site's list says, which can be out of date.
+    pub unread: HashSet<String>,
+}
+
+/// What a zone takes from its unit's own endpoint.
+const KUMO_LIVE_FIELDS: [&str; 6] = [
+    "power",
+    "operationMode",
+    "spHeat",
+    "spCool",
+    "roomTemp",
+    "connected",
+];
+
+/// Puts a unit's live state over what the site's zone list says about it.
+fn overlay_live_state(zone: &mut Value, device: &Value) {
+    let Some(adapter) = zone.get_mut("adapter").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for field in KUMO_LIVE_FIELDS {
+        if let Some(value) = device.get(field) {
+            adapter.insert(field.to_string(), value.clone());
+        }
+    }
+}
+
+/// Zone objects of the named Kumo site. The site's list can report a unit's
+/// previous set temperature for most of an hour after a change, so each
+/// unit's state is read from its own endpoint. Shares the process-wide token
 /// cache with the office client, so it costs no extra logins.
 pub(crate) async fn read_kumo_site_zones(
     config: &MitsubishiConfig,
     site_name: &str,
-) -> Result<Vec<Value>> {
-    KumoClient::for_account(config)?.site_zones(site_name).await
+) -> Result<KumoSiteZones> {
+    let client = KumoClient::for_account(config)?;
+    let mut site = KumoSiteZones {
+        zones: client.site_zones(site_name).await?,
+        unread: HashSet::new(),
+    };
+    let reads = site.zones.iter().map(|zone| {
+        let client = &client;
+        let serial = zone
+            .pointer("/adapter/deviceSerial")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        async move {
+            let serial = serial?;
+            let device = client.get_json(&format!("/v3/devices/{serial}")).await;
+            Some((serial, device))
+        }
+    });
+    let devices = futures_util::future::join_all(reads).await;
+    for (zone, device) in site.zones.iter_mut().zip(devices) {
+        match device {
+            Some((_, Ok(device))) if device.get("operationMode").is_some() => {
+                overlay_live_state(zone, &device);
+            }
+            Some((serial, result)) => {
+                if let Err(error) = result {
+                    tracing::warn!("could not read a Kumo unit's state: {error:#}");
+                }
+                site.unread.insert(serial);
+            }
+            None => {}
+        }
+    }
+    Ok(site)
 }
 
 /// Sends a mode command to any adapter on the account, by serial.
@@ -1075,6 +1140,27 @@ mod tests {
             let status = self.status.clone();
             Box::pin(async move { Ok(status) })
         }
+    }
+
+    #[test]
+    fn a_units_own_state_replaces_what_the_site_list_says() {
+        // Seen 2026-12-16: the list still had 23.5 six minutes after 25 was set.
+        let mut zone = json!({
+            "name": "Den",
+            "adapter": {
+                "deviceSerial": "A", "power": 1, "operationMode": "heat",
+                "spHeat": 23.5, "spCool": 19.5, "roomTemp": 19.5, "connected": true
+            }
+        });
+        let device = json!({
+            "deviceSerial": "A", "power": 1, "operationMode": "heat",
+            "spHeat": 25, "spCool": 19.5, "roomTemp": 21, "connected": true
+        });
+        overlay_live_state(&mut zone, &device);
+        let zone = crate::home::parse_home_zone(&zone).expect("zone");
+        assert_eq!(zone.name, "Den");
+        assert_eq!(zone.heat_setpoint_c, Some(25.0));
+        assert_eq!(zone.room_temp_c, Some(21.0));
     }
 
     #[test]

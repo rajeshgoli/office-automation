@@ -15,6 +15,10 @@
 //! A room whose monitor is offline is handed to the unit's own thermostat, as
 //! a room without a monitor is, and taken back when the monitor returns.
 //!
+//! A room can warm up first: for its first half hour it runs
+//! `WARM_UP_BOOST_F` above its set temperature, then eases down to it over
+//! two hours, so that walls, floor and bedding are warm and not only the air.
+//!
 //! Routines set rooms at times of day, the way a scene does. They are saved
 //! with the home settings and edited from the house app; `home.schedules` in
 //! config seeds them once.
@@ -66,9 +70,15 @@ const DEFAULT_TARGET_TEMP_F: i64 = 68;
 /// A room set to heat starts this far below its set temperature and stops
 /// this far above it (the other way round for cool).
 const BAND_HALF_WIDTH_F: f64 = 1.5;
+/// How far above its set temperature a room warming up runs at first.
+const WARM_UP_BOOST_F: i64 = 8;
+const WARM_UP_MAX_F: i64 = HOT_F as i64;
+const WARM_UP_HOLD_SECONDS: f64 = 30.0 * 60.0;
+/// After the hold the extra heat shrinks to nothing over this long.
+const WARM_UP_EASE_SECONDS: f64 = 2.0 * 60.0 * 60.0;
 /// Below this the house reads as cold.
 const COLD_F: f64 = 68.0;
-/// Above this the house reads as hot.
+/// Above this the house reads as hot. A warm-up never aims higher.
 const HOT_F: f64 = 82.0;
 /// Between seasons the house heats below this average and cools above it,
 /// switching only once the average is this far past it.
@@ -224,6 +234,9 @@ pub struct HomeZoneSettings {
     /// `band_half_width_f` past it, and starts again `band_half_width_f`
     /// short of it.
     pub target_temp_f: i64,
+    /// Unix seconds the room's last warm-up started; none when it was
+    /// cancelled or the room was turned off.
+    pub warm_up_started_at: Option<f64>,
     // Settings saved before set temperatures. Read once by `migrate`, never
     // written back.
     #[serde(rename = "automation_enabled", skip_serializing)]
@@ -240,6 +253,7 @@ impl Default for HomeZoneSettings {
             sensor_mac: None,
             mode: ZoneMode::Off,
             target_temp_f: DEFAULT_TARGET_TEMP_F,
+            warm_up_started_at: None,
             legacy_automation_enabled: None,
             legacy_heat_on_temp_f: None,
             legacy_heat_off_temp_f: None,
@@ -253,6 +267,35 @@ impl HomeZoneSettings {
             bail!("set temperature must be between {MIN_TARGET_TEMP_F} and {MAX_TARGET_TEMP_F} F");
         }
         Ok(())
+    }
+
+    /// The warm-up under way, if the room is in one. Only a heating house
+    /// warms rooms up.
+    fn warm_up(&self, now: f64, direction: HouseDirection) -> Option<WarmUpView> {
+        let started_at = self
+            .warm_up_started_at
+            .filter(|_| self.mode != ZoneMode::Off && direction == HouseDirection::Heat)?;
+        let holds_until = started_at + WARM_UP_HOLD_SECONDS;
+        let ends_at = holds_until + WARM_UP_EASE_SECONDS;
+        if now >= ends_at {
+            return None;
+        }
+        let share = ((ends_at - now) / WARM_UP_EASE_SECONDS).min(1.0);
+        let boosted_f = self.target_temp_f + (WARM_UP_BOOST_F as f64 * share).round() as i64;
+        Some(WarmUpView {
+            target_temp_f: boosted_f.min(WARM_UP_MAX_F).max(self.target_temp_f),
+            holds_until,
+            ends_at,
+        })
+    }
+
+    /// The settings as automation should act on them now: the set
+    /// temperature raised while the room warms up.
+    fn in_effect(mut self, now: f64, direction: HouseDirection) -> Self {
+        if let Some(warm_up) = self.warm_up(now, direction) {
+            self.target_temp_f = warm_up.target_temp_f;
+        }
+        self
     }
 
     /// Turns a heat band saved before set temperatures into one: automation
@@ -273,12 +316,26 @@ impl HomeZoneSettings {
     }
 }
 
+/// A warm-up under way.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WarmUpView {
+    /// What the room is heated to right now.
+    pub target_temp_f: i64,
+    /// When it starts easing down to the room's set temperature.
+    pub holds_until: f64,
+    /// When it is back at the room's set temperature.
+    pub ends_at: f64,
+}
+
 /// Partial update from the app. `sensor_mac: ""` unpairs the zone.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HomeZoneSettingsUpdate {
     pub sensor_mac: Option<String>,
     pub mode: Option<String>,
     pub target_temp_f: Option<i64>,
+    /// true warms the room up (one already under way carries on), false
+    /// goes straight to its set temperature.
+    pub warm_up: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -326,6 +383,9 @@ pub struct HomeRoutineRoom {
     /// Absent keeps the room's set temperature.
     #[serde(default)]
     pub target_temp_f: Option<i64>,
+    /// Warm the room up first.
+    #[serde(default)]
+    pub warm_up: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -369,7 +429,11 @@ struct HomeInner {
     lock: Option<LockStatus>,
     lock_updated_at: Option<f64>,
     lock_error: Option<String>,
-    last_lock_command_at: Option<f64>,
+    /// Whether the lock itself reported the state shown, rather than OA
+    /// having just commanded it or the report being unclear.
+    lock_confirmed: bool,
+    /// The last lock command sent.
+    lock_command: Option<LockCommand>,
     /// When each alert condition that holds now began, by condition key.
     alert_since: HashMap<String, f64>,
     pollen: Option<PollenToday>,
@@ -379,6 +443,54 @@ struct HomeInner {
     direction: Option<HouseDirection>,
     plugs: Vec<Plug>,
     plugs_error: Option<String>,
+}
+
+/// A lock or unlock OA sent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LockCommand {
+    locked: bool,
+    at: f64,
+    /// The cloud took it, and the lock has not reported that state yet.
+    awaiting_report: bool,
+}
+
+/// The lock state to show for a fresh `report`, and whether the lock itself
+/// reported it.
+///
+/// The cloud hears from the lock some seconds after a command, and between
+/// the two states it can report a code that says neither. Until the lock has
+/// reported, the state OA commanded stands. An unclear report never turns an
+/// unlocked door into an unknown one, and a commanded "locked" stands on its
+/// own only for [`LOCK_REPORT_SECONDS`]: after that the lock has to say so.
+fn lock_state_to_show(
+    report: LockStatus,
+    shown: Option<&LockStatus>,
+    command: Option<LockCommand>,
+    now: f64,
+) -> (LockStatus, bool) {
+    let awaited =
+        command.filter(|command| command.awaiting_report && now - command.at < LOCK_REPORT_SECONDS);
+    let as_commanded = |command: LockCommand| LockStatus {
+        locked: Some(command.locked),
+        state_changed_at: Some(command.at as i64),
+        ..report.clone()
+    };
+    match (report.locked, awaited) {
+        (Some(locked), Some(command)) if locked != command.locked => (as_commanded(command), false),
+        (Some(_), _) => (report, true),
+        (None, Some(command)) => (as_commanded(command), false),
+        (None, None) => match shown {
+            Some(shown) if shown.locked == Some(false) => (
+                LockStatus {
+                    locked: Some(false),
+                    state_changed_at: shown.state_changed_at,
+                    ..report
+                },
+                false,
+            ),
+            _ => (report, false),
+        },
+    }
 }
 
 /// The last hearts someone sent: every other phone rains hearts once.
@@ -552,6 +664,9 @@ pub struct HomeLockView {
     pub status: Option<LockStatus>,
     pub updated_at: Option<f64>,
     pub error: Option<String>,
+    /// The lock itself reported this state. False just after a command, or
+    /// while its reports are unclear.
+    pub confirmed: bool,
     pub allow_unlock: bool,
 }
 
@@ -569,6 +684,10 @@ pub struct HomeSnapshot {
     /// The unit starts this far short of the set temperature and stops this
     /// far past it.
     pub band_half_width_f: f64,
+    /// A warm-up starts this far above a room's set temperature, but never
+    /// aims above `warm_up_max_f`.
+    pub warm_up_boost_f: i64,
+    pub warm_up_max_f: i64,
     pub min_target_temp_f: i64,
     pub max_target_temp_f: i64,
     /// Absent when no lock is configured.
@@ -610,6 +729,8 @@ pub struct HomeZoneView {
     /// the room alone until it is changed in the house app.
     pub paused_by_kumo: bool,
     pub automation_status: Option<String>,
+    /// The room is being heated above its set temperature for a while.
+    pub warm_up: Option<WarmUpView>,
     /// heating, cooling, idle (set to heat or cool, unit resting) or off.
     pub activity: &'static str,
 }
@@ -767,13 +888,17 @@ impl HomeState {
                     .as_ref()
                     .map(|mac| self.sensor_view(&inner, mac, Some(zone.serial.clone()), now));
                 let runtime = inner.runtime.get(&zone.serial);
+                let paused_by_kumo = inner.settings.paused_by_kumo.contains(&zone.serial);
                 HomeZoneView {
                     zone: zone.clone(),
                     sensor,
                     manual_hold_until: runtime
                         .and_then(|runtime| runtime.manual_hold_until)
                         .filter(|until| *until > now),
-                    paused_by_kumo: inner.settings.paused_by_kumo.contains(&zone.serial),
+                    paused_by_kumo,
+                    warm_up: settings
+                        .warm_up(now, inner.direction.unwrap_or(HouseDirection::Heat))
+                        .filter(|_| !paused_by_kumo),
                     automation_status: runtime.and_then(|runtime| runtime.status.clone()),
                     activity: zone_activity(zone, &settings),
                     settings,
@@ -793,12 +918,15 @@ impl HomeState {
             recent_actions,
             default_zone_settings: HomeZoneSettings::default(),
             band_half_width_f: BAND_HALF_WIDTH_F,
+            warm_up_boost_f: WARM_UP_BOOST_F,
+            warm_up_max_f: WARM_UP_MAX_F,
             min_target_temp_f: MIN_TARGET_TEMP_F,
             max_target_temp_f: MAX_TARGET_TEMP_F,
             lock: self.door_lock.as_ref().map(|_| HomeLockView {
                 status: inner.lock.clone(),
                 updated_at: inner.lock_updated_at,
                 error: inner.lock_error.clone(),
+                confirmed: inner.lock_confirmed,
                 allow_unlock: self.config.lock.allow_unlock,
             }),
             scenes: self
@@ -1003,7 +1131,13 @@ impl HomeState {
                 continue;
             };
             match self
-                .set_room(&zone.serial, &room.mode, room.target_temp_f, source)
+                .set_room(
+                    &zone.serial,
+                    &room.mode,
+                    room.target_temp_f,
+                    room.warm_up,
+                    source,
+                )
                 .await
             {
                 Ok(()) => set.push(zone.name.clone()),
@@ -1018,12 +1152,17 @@ impl HomeState {
         serial: &str,
         mode: &str,
         target_temp_f: Option<i64>,
+        warm_up: bool,
         source: &str,
     ) -> Result<()> {
+        // A routine or scene that warms rooms up still sets them while the
+        // house cools.
+        let warm_up = warm_up && self.read().direction != Some(HouseDirection::Cool);
         let update = HomeZoneSettingsUpdate {
             sensor_mac: None,
             mode: Some(mode.to_string()),
             target_temp_f,
+            warm_up: (warm_up && ZoneMode::parse(mode) != Some(ZoneMode::Off)).then_some(true),
         };
         self.update_zone_settings(serial, update)?;
         self.apply_zone_now_from(serial, source).await
@@ -1042,7 +1181,13 @@ impl HomeState {
                 .and_then(|value| value.as_str().map(str::to_string))
                 .unwrap_or_else(|| "off".to_string());
             match self
-                .set_room(&room.serial, &mode, room.target_temp_f, "schedule")
+                .set_room(
+                    &room.serial,
+                    &mode,
+                    room.target_temp_f,
+                    room.warm_up,
+                    "schedule",
+                )
                 .await
             {
                 Ok(()) => set.push(name),
@@ -1145,6 +1290,7 @@ impl HomeState {
                         serial: zone.serial.clone(),
                         mode,
                         target_temp_f: room.target_temp_f,
+                        warm_up: room.warm_up,
                     }),
                     _ => tracing::warn!(
                         "home.schedules at {}: skipped room {:?} ({:?})",
@@ -1397,11 +1543,28 @@ impl HomeState {
         let Some(client) = self.door_lock.clone() else {
             return;
         };
+        let asked_at = unix_now();
         let result = client.lock_status().await;
         let mut inner = self.write();
         match result {
-            Ok(status) => {
+            Ok(report) => {
+                if inner.lock.as_ref().map(|lock| lock.open_status) != Some(report.open_status) {
+                    tracing::info!("front door reports openStatus {:?}", report.open_status);
+                }
+                // A report read before a command says nothing about it.
+                if inner
+                    .lock_command
+                    .is_some_and(|command| command.at > asked_at)
+                {
+                    return;
+                }
+                let (status, confirmed) =
+                    lock_state_to_show(report, inner.lock.as_ref(), inner.lock_command, unix_now());
+                if confirmed && let Some(command) = inner.lock_command.as_mut() {
+                    command.awaiting_report = false;
+                }
                 inner.lock = Some(status);
+                inner.lock_confirmed = confirmed;
                 inner.lock_updated_at = Some(unix_now());
                 inner.lock_error = None;
             }
@@ -1423,17 +1586,24 @@ impl HomeState {
             bail!("unlocking from OA is turned off");
         }
         let _guard = self.door_lock_commands.lock().await;
-        let now = unix_now();
-        let status = {
+        let (status, last) = {
             let inner = self.read();
-            if inner
-                .last_lock_command_at
-                .is_some_and(|at| now - at < LOCK_COMMAND_INTERVAL_SECONDS)
-            {
-                bail!("wait a few seconds between lock commands");
-            }
-            inner.lock.clone()
+            (inner.lock.clone(), inner.lock_command)
         };
+        // The lock needs a few seconds between commands. A repeat of the one
+        // just sent is done already; the opposite one waits its turn.
+        if let Some(last) = last {
+            let wait = LOCK_COMMAND_INTERVAL_SECONDS - (unix_now() - last.at);
+            if wait > 0.0 {
+                if last.locked == locked && last.awaiting_report {
+                    return Ok(());
+                }
+                time::sleep(Duration::from_secs_f64(
+                    wait.min(LOCK_COMMAND_INTERVAL_SECONDS),
+                ))
+                .await;
+            }
+        }
         let status = match status {
             Some(status) => status,
             None => client.lock_status().await?,
@@ -1442,8 +1612,14 @@ impl HomeState {
             bail!("this lock is behind a Philips gateway, which OA does not drive");
         }
         let action = if locked { "lock" } else { "unlock" };
-        self.write().last_lock_command_at = Some(now);
         let result = client.set_locked(&status.esn, locked).await;
+        let now = unix_now();
+        let command = LockCommand {
+            locked,
+            at: now,
+            awaiting_report: result.is_ok(),
+        };
+        self.write().lock_command = Some(command);
         let reason = format!("Home tab ({requested_by})");
         let row = HomeActionRow {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -1470,12 +1646,19 @@ impl HomeState {
                 current.locked = Some(locked);
                 current.state_changed_at = Some(now as i64);
             }
+            inner.lock_confirmed = false;
         }
-        // The cloud learns the new state from the lock a few seconds later.
+        // The cloud learns the new state from the lock a few seconds later:
+        // ask until it has, rather than at the next regular poll.
         let home = self.clone();
         tokio::spawn(async move {
-            time::sleep(Duration::from_secs(LOCK_CONFIRM_DELAY_SECONDS)).await;
-            home.refresh_door_lock().await;
+            while unix_now() - now < LOCK_REPORT_SECONDS + LOCK_CONFIRM_INTERVAL_SECONDS as f64 {
+                time::sleep(Duration::from_secs(LOCK_CONFIRM_INTERVAL_SECONDS)).await;
+                if home.read().lock_command != Some(command) {
+                    return;
+                }
+                home.refresh_door_lock().await;
+            }
         });
         Ok(())
     }
@@ -1518,19 +1701,30 @@ impl HomeState {
     /// Reads the home site's zones and notices modes changed outside OA.
     pub async fn refresh_zones(&self) -> Result<()> {
         let result = read_kumo_site_zones(&self.mitsubishi, &self.config.kumo_site_name).await;
-        let raw_zones = match result {
-            Ok(raw_zones) => raw_zones,
+        let site = match result {
+            Ok(site) => site,
             Err(error) => {
                 self.write().kumo_error = Some(format!("{error:#}"));
                 return Err(error);
             }
         };
-        let zones: Vec<HomeZone> = raw_zones.iter().filter_map(parse_home_zone).collect();
+        let mut zones: Vec<HomeZone> = site.zones.iter().filter_map(parse_home_zone).collect();
         let now = unix_now();
         let mut external_changes = Vec::new();
         {
             let mut inner = self.write();
-            for zone in &zones {
+            for zone in &mut zones {
+                if site.unread.contains(&zone.serial) {
+                    // The list alone can be most of an hour out of date:
+                    // keep what the unit last said, and read nothing into it.
+                    if let Some(known) = inner.zones.iter().find(|z| z.serial == zone.serial) {
+                        *zone = HomeZone {
+                            connected: zone.connected,
+                            ..known.clone()
+                        };
+                    }
+                    continue;
+                }
                 let runtime = inner.runtime.entry(zone.serial.clone()).or_default();
                 if note_reported(runtime, zone, now) {
                     external_changes.push(zone.clone());
@@ -1544,6 +1738,11 @@ impl HomeState {
                 // Whatever OA handed the unit's thermostat is gone: hand it
                 // over afresh once the pause ends.
                 runtime.applied_setting = None;
+                // Whoever changed the room by hand wants that, not the rest
+                // of a warm-up.
+                if let Some(settings) = inner.settings.zones.get_mut(&zone.serial) {
+                    newly_paused |= settings.warm_up_started_at.take().is_some();
+                }
             }
             if newly_paused
                 && let Err(error) =
@@ -1575,7 +1774,8 @@ impl HomeState {
     }
 
     /// One automation pass over every zone.
-    /// The zone's decision from its current settings, reading and runtime.
+    /// The zone's decision from its settings in effect now (a warm-up raises
+    /// the set temperature), reading and runtime.
     fn decide_zone_now(
         &self,
         serial: &str,
@@ -1589,7 +1789,8 @@ impl HomeState {
             .zones
             .get(serial)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .in_effect(now, direction);
         let sensor = settings
             .sensor_mac
             .as_ref()
@@ -1957,6 +2158,26 @@ impl HomeState {
         if let Some(value) = update.target_temp_f {
             settings.target_temp_f = value;
         }
+        if settings.mode == ZoneMode::Off {
+            if update.warm_up == Some(true) {
+                bail!("turn the room on to warm it up");
+            }
+            settings.warm_up_started_at = None;
+        }
+        match update.warm_up {
+            Some(true) => {
+                let now = unix_now();
+                let direction = inner.direction.unwrap_or(HouseDirection::Heat);
+                if direction == HouseDirection::Cool {
+                    bail!("the house is cooling");
+                }
+                if settings.warm_up(now, direction).is_none() {
+                    settings.warm_up_started_at = Some(now);
+                }
+            }
+            Some(false) => settings.warm_up_started_at = None,
+            None => {}
+        }
         settings.validate()?;
 
         let mut next = inner.settings.clone();
@@ -2107,7 +2328,9 @@ impl HomeState {
 
 const LOCK_ACTION_ID: &str = "front-door-lock";
 const LOCK_COMMAND_INTERVAL_SECONDS: f64 = 5.0;
-const LOCK_CONFIRM_DELAY_SECONDS: u64 = 15;
+const LOCK_CONFIRM_INTERVAL_SECONDS: u64 = 5;
+/// How long the lock gets to report a state OA commanded.
+const LOCK_REPORT_SECONDS: f64 = 60.0;
 const PLUG_CONFIRM_DELAY_SECONDS: u64 = 5;
 
 fn plugs_client(config: &HomeConfig) -> Option<Arc<HubspaceClient>> {
@@ -2467,17 +2690,24 @@ pub fn decide_zone(
     };
     match direction {
         HouseDirection::Heat => {
+            let heat_setpoint_c = heat_start_setpoint_c(target_f + width_f);
             let start = |action: &'static str| ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Heat,
-                    Some(heat_start_setpoint_c(zone, target_f + width_f)),
-                ),
+                command: HvacModeCommand::new(HvacControlMode::Heat, Some(heat_setpoint_c)),
                 action,
                 temp_f,
             };
             match zone.mode.as_str() {
                 "heat" if temp_f >= target_f + width_f => stop("pause heat"),
                 "heat" if handed_over => start("take the room back from the unit's thermostat"),
+                // The set temperature went up while the unit runs: its own
+                // would stop it short.
+                "heat"
+                    if zone
+                        .heat_setpoint_c
+                        .is_some_and(|at| at < heat_setpoint_c - SETPOINT_TOLERANCE_C) =>
+                {
+                    start("raise the unit's set temperature")
+                }
                 "heat" => idle("heating"),
                 _ if temp_f <= target_f - width_f => start("start heat"),
                 "off" => idle("in band"),
@@ -2487,17 +2717,22 @@ pub fn decide_zone(
             }
         }
         HouseDirection::Cool => {
+            let cool_setpoint_c = cool_start_setpoint_c(target_f - width_f);
             let start = |action: &'static str| ZoneDecision::Command {
-                command: HvacModeCommand::new(
-                    HvacControlMode::Cool,
-                    Some(cool_start_setpoint_c(zone, target_f - width_f)),
-                ),
+                command: HvacModeCommand::new(HvacControlMode::Cool, Some(cool_setpoint_c)),
                 action,
                 temp_f,
             };
             match zone.mode.as_str() {
                 "cool" if temp_f <= target_f - width_f => stop("stop cool"),
                 "cool" if handed_over => start("take the room back from the unit's thermostat"),
+                "cool"
+                    if zone
+                        .cool_setpoint_c
+                        .is_some_and(|at| at > cool_setpoint_c + SETPOINT_TOLERANCE_C) =>
+                {
+                    start("lower the unit's set temperature")
+                }
                 "cool" => idle("cooling"),
                 _ if temp_f >= target_f + width_f => start("start cool"),
                 "off" => idle("in band"),
@@ -2582,24 +2817,14 @@ fn fresh_temp_c(sensor: Option<&HomeSensorReading>, config: &HomeConfig, now: f6
 
 /// The unit's own setpoint is only a backstop: it must sit above the point
 /// where OA stops heating, or the unit would stop before the room got there.
-fn heat_start_setpoint_c(zone: &HomeZone, stop_at_f: f64) -> f64 {
-    let floor = fahrenheit_to_celsius(stop_at_f) + 1.0;
-    round_half_degree(
-        zone.heat_setpoint_c
-            .unwrap_or(floor)
-            .max(floor)
-            .clamp(16.0, 28.0),
-    )
+/// It does not carry over a higher one the unit had, such as a warm-up's:
+/// that would let the room overheat whenever OA cannot reach the unit.
+fn heat_start_setpoint_c(stop_at_f: f64) -> f64 {
+    round_half_degree((fahrenheit_to_celsius(stop_at_f) + 1.0).clamp(16.0, 28.0))
 }
 
-fn cool_start_setpoint_c(zone: &HomeZone, stop_at_f: f64) -> f64 {
-    let ceiling = fahrenheit_to_celsius(stop_at_f) - 1.0;
-    round_half_degree(
-        zone.cool_setpoint_c
-            .unwrap_or(ceiling)
-            .min(ceiling)
-            .clamp(17.0, 30.0),
-    )
+fn cool_start_setpoint_c(stop_at_f: f64) -> f64 {
+    round_half_degree((fahrenheit_to_celsius(stop_at_f) - 1.0).clamp(17.0, 30.0))
 }
 
 pub fn parse_home_zone(zone: &Value) -> Option<HomeZone> {
@@ -2678,8 +2903,9 @@ mod tests {
             power: mode != "off",
             mode: mode.to_string(),
             room_temp_c: Some(20.0),
-            heat_setpoint_c: Some(16.0),
-            cool_setpoint_c: Some(29.5),
+            // A running unit has the setpoint OA starts it with.
+            heat_setpoint_c: Some(if mode == "heat" { 28.0 } else { 16.0 }),
+            cool_setpoint_c: Some(if mode == "cool" { 17.0 } else { 29.5 }),
         }
     }
 
@@ -3298,6 +3524,7 @@ mod tests {
                     serial: (*serial).into(),
                     mode: *mode,
                     target_temp_f: *target_temp_f,
+                    warm_up: false,
                 })
                 .collect(),
         }
@@ -3389,11 +3616,13 @@ mod tests {
                     name: "den".into(),
                     mode: "auto".into(),
                     target_temp_f: Some(70),
+                    warm_up: false,
                 },
                 HomeSceneRoomConfig {
                     name: "Attic".into(),
                     mode: "off".into(),
                     target_temp_f: None,
+                    warm_up: false,
                 },
             ],
         }];
@@ -3404,6 +3633,7 @@ mod tests {
                 name: "Attic".into(),
                 mode: "off".into(),
                 target_temp_f: None,
+                warm_up: false,
             }],
         };
         let bad_time = crate::config::HomeScheduleConfig {
@@ -3694,5 +3924,189 @@ mod tests {
         // A clock ahead of ours is clamped; no timestamp means now.
         assert_eq!(sample_time(Some(1_796_960_600), now), now);
         assert_eq!(sample_time(None, now), now);
+    }
+
+    #[test]
+    fn a_warm_up_holds_then_eases_down_to_the_set_temperature() {
+        let settings = HomeZoneSettings {
+            target_temp_f: 69,
+            warm_up_started_at: Some(NOW),
+            ..enabled_settings()
+        };
+        let at = |minutes: f64| {
+            settings
+                .clone()
+                .in_effect(NOW + minutes * 60.0, HouseDirection::Heat)
+                .target_temp_f
+        };
+        assert_eq!(at(0.0), 77);
+        assert_eq!(at(30.0), 77);
+        assert_eq!(at(60.0), 75);
+        assert_eq!(at(90.0), 73);
+        assert_eq!(at(120.0), 71);
+        assert_eq!(at(150.0), 69);
+        assert!(
+            settings
+                .warm_up(NOW + 150.0 * 60.0, HouseDirection::Heat)
+                .is_none()
+        );
+        // Not while the house cools, nor in a room that is off.
+        assert!(settings.warm_up(NOW, HouseDirection::Cool).is_none());
+        let off = HomeZoneSettings {
+            mode: ZoneMode::Off,
+            ..settings.clone()
+        };
+        assert!(off.warm_up(NOW, HouseDirection::Heat).is_none());
+        // Never into hot, and never below a set temperature already there.
+        for (set_to, aims_at) in [(77, 82), (84, 84)] {
+            let warm = HomeZoneSettings {
+                target_temp_f: set_to,
+                ..settings.clone()
+            };
+            let warm_up = warm.warm_up(NOW, HouseDirection::Heat).unwrap();
+            assert_eq!(warm_up.target_temp_f, aims_at);
+        }
+    }
+
+    #[test]
+    fn a_warm_up_starts_once_and_ends_when_the_room_is_turned_off() {
+        let mut den = zone("off");
+        den.serial = "A".into();
+        let (home, _dir) = test_home(vec![den], &[]);
+        home.write().direction = Some(HouseDirection::Heat);
+        let update = |mode: Option<&str>, warm_up: Option<bool>| {
+            home.update_zone_settings(
+                "A",
+                HomeZoneSettingsUpdate {
+                    sensor_mac: None,
+                    mode: mode.map(str::to_string),
+                    target_temp_f: None,
+                    warm_up,
+                },
+            )
+        };
+        assert!(update(None, Some(true)).is_err(), "the room is off");
+        let first = update(Some("auto"), Some(true)).unwrap().warm_up_started_at;
+        assert!(first.is_some());
+        let boosted = DEFAULT_TARGET_TEMP_F + WARM_UP_BOOST_F;
+        let (_, settings, _, decision) = home.decide_zone_now("A", unix_now()).unwrap();
+        assert_eq!(settings.target_temp_f, boosted);
+        assert_eq!(commanded_mode(&decision), Some(HvacControlMode::Heat));
+        let shown = home.snapshot().zones[0].clone();
+        assert_eq!(shown.settings.target_temp_f, DEFAULT_TARGET_TEMP_F);
+        assert_eq!(shown.warm_up.unwrap().target_temp_f, boosted);
+        // Asked for again, e.g. by Goodnight after a routine, it carries on.
+        assert_eq!(update(None, Some(true)).unwrap().warm_up_started_at, first);
+        assert_eq!(update(Some("off"), None).unwrap().warm_up_started_at, None);
+        assert_eq!(update(Some("auto"), None).unwrap().warm_up_started_at, None);
+        home.write().direction = Some(HouseDirection::Cool);
+        assert!(update(None, Some(true)).is_err(), "the house cools");
+    }
+
+    #[test]
+    fn a_running_unit_follows_a_raised_set_temperature() {
+        // Heating at 23.0 C for 70F when a warm-up asks for 77F.
+        let mut running = zone("heat");
+        running.heat_setpoint_c = Some(23.0);
+        let decide = |target_temp_f: i64, zone: &HomeZone, runtime: &ZoneRuntime| {
+            decide_zone(
+                zone,
+                &HomeZoneSettings {
+                    target_temp_f,
+                    ..enabled_settings()
+                },
+                Some(&reading_f(70.0)),
+                runtime,
+                &HomeConfig::default(),
+                NOW,
+                HouseDirection::Heat,
+            )
+        };
+        let runtime = ZoneRuntime::default();
+        let ZoneDecision::Command { command, .. } = decide(77, &running, &runtime) else {
+            panic!("expected a command");
+        };
+        assert_eq!(command.mode, HvacControlMode::Heat);
+        assert_eq!(command.setpoint_c, Some(27.0));
+        // Once the unit has it, or when less is asked for, it is left alone.
+        running.heat_setpoint_c = Some(27.0);
+        assert!(commanded_mode(&decide(77, &running, &runtime)).is_none());
+        assert!(commanded_mode(&decide(70, &running, &runtime)).is_none());
+        // The next start does not keep the warm-up's higher setpoint.
+        let mut resting = zone("off");
+        resting.heat_setpoint_c = Some(27.0);
+        let ZoneDecision::Command { command, .. } = decide(72, &resting, &runtime) else {
+            panic!("expected a command");
+        };
+        assert_eq!(command.setpoint_c, Some(24.0));
+    }
+
+    fn lock_report(locked: Option<bool>, state_changed_at: i64) -> LockStatus {
+        LockStatus {
+            name: "Front door".into(),
+            model: None,
+            locked,
+            open_status: None,
+            state_changed_at: Some(state_changed_at),
+            battery_percent: None,
+            online: true,
+            rssi_dbm: None,
+            auto_lock: false,
+            esn: "ESN".into(),
+            gateway: false,
+        }
+    }
+
+    #[test]
+    fn the_door_shows_what_was_commanded_until_the_lock_reports() {
+        let command = |locked: bool| {
+            Some(LockCommand {
+                locked,
+                at: NOW,
+                awaiting_report: true,
+            })
+        };
+        let show = |report: Option<bool>, shown: Option<bool>, command, after: f64| {
+            let shown = lock_report(shown, NOW as i64);
+            let report = lock_report(report, NOW as i64 - 500);
+            let (status, confirmed) =
+                lock_state_to_show(report, Some(&shown), command, NOW + after);
+            (status.locked, confirmed)
+        };
+        for locked in [true, false] {
+            // The old state, or a code that says neither, is not news yet.
+            for report in [Some(!locked), None] {
+                assert_eq!(
+                    show(report, Some(locked), command(locked), 15.0),
+                    (Some(locked), false)
+                );
+            }
+            assert_eq!(
+                show(Some(locked), Some(locked), command(locked), 15.0),
+                (Some(locked), true)
+            );
+            // A command that did not take is not shown as done for long.
+            assert_eq!(
+                show(Some(!locked), Some(locked), command(locked), 90.0),
+                (Some(!locked), true)
+            );
+        }
+        // Unclear for good: an unlocked door stays unlocked, so it can still
+        // be locked and alerted on; "locked" needs the lock's word.
+        assert_eq!(
+            show(None, Some(false), command(false), 900.0),
+            (Some(false), false)
+        );
+        assert_eq!(show(None, Some(true), command(true), 90.0), (None, false));
+        // Once the lock confirmed a command, a change by hand shows at once.
+        let confirmed = Some(LockCommand {
+            locked: false,
+            at: NOW,
+            awaiting_report: false,
+        });
+        assert_eq!(
+            show(Some(true), Some(false), confirmed, 20.0),
+            (Some(true), true)
+        );
     }
 }

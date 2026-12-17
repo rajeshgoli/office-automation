@@ -40,12 +40,18 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
         json.decodeFromString(HouseSnapshot.serializer(), request("house", body = null))
 
     /** Sets what a room does; the server acts on it straight away. */
-    suspend fun setRoom(serial: String, mode: RoomMode? = null, targetTempF: Int? = null) {
+    suspend fun setRoom(
+        serial: String,
+        mode: RoomMode? = null,
+        targetTempF: Int? = null,
+        warmUp: Boolean? = null,
+    ) {
         post(
             "house/zones/${encode(serial)}/settings",
             buildJsonObject {
                 if (mode != null) put("mode", mode.wire)
                 if (targetTempF != null) put("target_temp_f", targetTempF)
+                if (warmUp != null) put("warm_up", warmUp)
             },
         )
     }

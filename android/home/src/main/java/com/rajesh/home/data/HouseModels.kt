@@ -13,6 +13,10 @@ data class HouseSnapshot(
     @SerialName("kumo_error") val kumoError: String? = null,
     /** A room set to heat starts this far below its set temperature and stops this far above. */
     @SerialName("band_half_width_f") val bandHalfWidthF: Double = 1.5,
+    /** A warm-up starts this far above a room's set temperature; 0 from a server without warm-ups. */
+    @SerialName("warm_up_boost_f") val warmUpBoostF: Int = 0,
+    /** A warm-up never aims above this. */
+    @SerialName("warm_up_max_f") val warmUpMaxF: Int = 82,
     @SerialName("min_target_temp_f") val minTargetTempF: Int = 55,
     @SerialName("max_target_temp_f") val maxTargetTempF: Int = 85,
     /** Absent when no front door lock is configured. */
@@ -69,6 +73,8 @@ data class HouseRoutineRoom(
     val mode: String,
     /** Absent keeps the room's set temperature. */
     @SerialName("target_temp_f") val targetTempF: Int? = null,
+    /** Run the room warmer first, then ease down to its set temperature. */
+    @SerialName("warm_up") val warmUp: Boolean = false,
 ) {
     val on: Boolean get() = mode != "off"
 }
@@ -208,6 +214,17 @@ data class HouseZoneSettings(
     val roomMode: RoomMode get() = RoomMode.fromWire(mode)
 }
 
+/** A room running warm first, so that walls and floor are warm and not only the air. */
+@Serializable
+data class WarmUp(
+    /** What the room is heated to right now. */
+    @SerialName("target_temp_f") val targetTempF: Int,
+    /** When it starts easing down to the set temperature. */
+    @SerialName("holds_until") val holdsUntil: Double,
+    /** When it is back at the set temperature. */
+    @SerialName("ends_at") val endsAt: Double,
+)
+
 @Serializable
 data class HouseZone(
     val serial: String,
@@ -221,6 +238,8 @@ data class HouseZone(
     @SerialName("manual_hold_until") val manualHoldUntil: Double? = null,
     /** Changed in the Kumo app or on the remote: OA leaves it alone until it's changed here. */
     @SerialName("paused_by_kumo") val pausedByKumo: Boolean = false,
+    /** The room is being heated above its set temperature for a while. */
+    @SerialName("warm_up") val warmUp: WarmUp? = null,
     /** heating, cooling, idle or off. */
     val activity: String = "off",
 ) {
@@ -277,5 +296,7 @@ data class HouseLock(
     val online: Boolean? = null,
     @SerialName("updated_at") val updatedAt: Double? = null,
     val error: String? = null,
+    /** The lock itself reported [locked], rather than it being what was last sent to it. */
+    val confirmed: Boolean = true,
     @SerialName("allow_unlock") val allowUnlock: Boolean = false,
 )

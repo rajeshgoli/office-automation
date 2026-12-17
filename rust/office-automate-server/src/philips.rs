@@ -45,6 +45,9 @@ pub struct LockStatus {
     /// `openStatus`: 1 is locked. Anything else is reported as unlocked only
     /// when it is 0; other values stay unknown.
     pub locked: Option<bool>,
+    /// `openStatus` as sent.
+    #[serde(skip)]
+    pub open_status: Option<i64>,
     /// Unix seconds of the last lock state change.
     pub state_changed_at: Option<i64>,
     pub battery_percent: Option<i64>,
@@ -388,6 +391,7 @@ fn parse_lock(device: &Value) -> Option<LockStatus> {
             Some(0) => Some(false),
             _ => None,
         },
+        open_status: number("openStatus"),
         state_changed_at: number("openStatusTime").filter(|seconds| *seconds > 0),
         battery_percent: number("power").filter(|percent| (0..=100).contains(percent)),
         online: number("online") == Some(1),
