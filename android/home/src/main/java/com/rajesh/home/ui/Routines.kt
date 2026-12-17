@@ -292,6 +292,10 @@ private fun RoutineEditor(
             },
         )
     }
+    // Serials of the rooms that warm up first.
+    var warmUps by rememberSaveable(routine?.id) {
+        mutableStateOf(ArrayList(routine?.rooms.orEmpty().filter { it.warmUp }.map { it.serial }))
+    }
     // Rooms the routine names that Kumo no longer reports are kept as they are.
     val unknownRooms = routine?.rooms.orEmpty().filter { room -> zones.none { it.serial == room.serial } }
 
@@ -302,7 +306,12 @@ private fun RoutineEditor(
         rooms = zones.mapNotNull { zone ->
             when (steps[zone.serial]) {
                 RoomStep.Off -> HouseRoutineRoom(zone.serial, "off")
-                RoomStep.On -> HouseRoutineRoom(zone.serial, "auto", temps[zone.serial])
+                RoomStep.On -> HouseRoutineRoom(
+                    zone.serial,
+                    "auto",
+                    temps[zone.serial],
+                    warmUp = zone.serial in warmUps,
+                )
                 else -> null
             }
         } + unknownRooms,
@@ -412,6 +421,34 @@ private fun RoutineEditor(
                                 temps = temps + (zone.serial to temp + 1)
                             }
                         }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Warm up first", fontSize = 15.sp, color = HomeColors.Secondary)
+                                Text(
+                                    "Warmer for half an hour, then slowly down over 2 hours",
+                                    fontSize = 13.sp,
+                                    color = HomeColors.Secondary,
+                                )
+                            }
+                            Switch(
+                                checked = zone.serial in warmUps,
+                                onCheckedChange = { on ->
+                                    warmUps = ArrayList(if (on) warmUps + zone.serial else warmUps - zone.serial)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = HomeColors.Heat,
+                                    uncheckedThumbColor = Color.White,
+                                    uncheckedTrackColor = HomeColors.TileRaised,
+                                    uncheckedBorderColor = Color.Transparent,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -466,9 +503,11 @@ private fun clockLabel(at: String): String =
 /** "Den, Study on at 70° · Guest room off". */
 private fun routineSummary(routine: HouseRoutine, nameOf: (String) -> String, unit: TempUnit): String {
     val parts = mutableListOf<String>()
-    routine.rooms.filter { it.on }.groupBy { it.targetTempF }.forEach { (temp, rooms) ->
+    routine.rooms.filter { it.on }.groupBy { it.targetTempF to it.warmUp }.forEach { (setting, rooms) ->
+        val (temp, warmUp) = setting
         val names = rooms.joinToString(", ") { nameOf(it.serial) }
-        parts += if (temp != null) "$names on at ${setTemp(temp, unit)}" else "$names on"
+        parts += (if (temp != null) "$names on at ${setTemp(temp, unit)}" else "$names on") +
+            if (warmUp) " after a warm-up" else ""
     }
     routine.rooms.filter { !it.on }.takeIf { it.isNotEmpty() }?.let { rooms ->
         parts += rooms.joinToString(", ") { nameOf(it.serial) } + " off"

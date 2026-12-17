@@ -3,6 +3,7 @@ package com.rajesh.home.ui
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.rajesh.home.data.HouseLock
+import com.rajesh.home.data.HouseSnapshot
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
 import com.rajesh.home.data.TempUnit
@@ -127,16 +128,31 @@ fun roomStatus(zone: HouseZone, mode: RoomMode, targetF: Int, unit: TempUnit): S
     return when {
         !zone.connected -> "Not responding"
         zone.pausedByKumo -> when (zone.mode) {
-            "off" -> "Off · set in Kumo"
-            "heat" -> "Heating · set in Kumo"
-            "cool" -> "Cooling · set in Kumo"
-            else -> "On · set in Kumo"
+            "off" -> "Off · set by hand"
+            "heat" -> "Heating · set by hand"
+            "cool" -> "Cooling · set by hand"
+            else -> "On · set by hand"
         }
         mode == RoomMode.Off -> if (zone.activity == "off") "Off" else "Off · unit running"
+        zone.warmUp != null -> "Warming up to ${setTemp(zone.warmUp.targetTempF, unit)}"
         zone.activity == "heating" -> "Heating to $target"
         zone.activity == "cooling" -> "Cooling to $target"
         else -> "On · set to $target"
     }
+}
+
+/** What a room set to [targetF] warms up to first; null when it can't, as while the house cools. */
+fun warmUpFirstTarget(house: HouseSnapshot, targetF: Int): Int? =
+    minOf(targetF + house.warmUpBoostF, house.warmUpMaxF).takeIf { it > targetF && house.direction != "cool" }
+
+/** What the front door tile says; [sending] is the state a command on its way asks for (true locks). */
+fun lockStatus(lock: HouseLock, sending: Boolean?): String = when {
+    sending != null -> if (sending) "Locking…" else "Unlocking…"
+    lock.locked == true && !lock.confirmed -> "Locked · waiting for the lock to confirm"
+    lock.locked == true -> "Locked"
+    lock.locked == false -> "Unlocked"
+    lock.online == false -> "Not responding"
+    else -> "Can't tell if it's locked"
 }
 
 /** The line under the big "Home" title. */

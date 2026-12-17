@@ -2230,7 +2230,8 @@ async fn house_zone_settings(
         return house_disabled();
     }
     let home = state.home.clone();
-    let applies_now = payload.mode.is_some() || payload.target_temp_f.is_some();
+    let applies_now =
+        payload.mode.is_some() || payload.target_temp_f.is_some() || payload.warm_up.is_some();
     let zone_serial = serial.clone();
     match tokio::task::spawn_blocking(move || home.update_zone_settings(&zone_serial, payload))
         .await

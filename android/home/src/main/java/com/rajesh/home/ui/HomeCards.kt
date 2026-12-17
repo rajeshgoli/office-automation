@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rajesh.home.data.HouseGarage
 import com.rajesh.home.data.HouseLock
+import com.rajesh.home.data.WarmUp
 import com.rajesh.home.data.HouseZone
 import com.rajesh.home.data.RoomMode
 import com.rajesh.home.data.ZoneHistory
@@ -204,19 +205,14 @@ fun UpdateTile(versionName: String, installing: Boolean, onInstall: () -> Unit, 
 // --- Front door ----------------------------------------------------------------
 
 @Composable
-fun LockTile(lock: HouseLock, busy: Boolean, onCommand: (unlock: Boolean) -> Unit) {
+fun LockTile(lock: HouseLock, sending: Boolean?, onCommand: (unlock: Boolean) -> Unit) {
     var confirmUnlock by remember { mutableStateOf(false) }
     val locked = lock.locked
     val name = lock.name ?: "Front Door"
     val lowBattery = lock.batteryPercent != null && lock.batteryPercent <= 25
-    val status = when {
-        busy -> if (locked == true) "Unlocking…" else "Locking…"
-        locked == true -> "Locked"
-        locked == false -> "Unlocked"
-        lock.online == false -> "Not responding"
-        else -> "Checking…"
-    }
-    val since = lock.stateChangedAt?.takeIf { locked != null && !busy }?.let { " since ${timeOf(it)}" }.orEmpty()
+    val status = lockStatus(lock, sending)
+    val settled = sending == null && (locked == false || (locked == true && lock.confirmed))
+    val since = lock.stateChangedAt?.takeIf { settled }?.let { " since ${timeOf(it)}" }.orEmpty()
 
     Tile(
         modifier = Modifier.fillMaxWidth(),
@@ -255,18 +251,24 @@ fun LockTile(lock: HouseLock, busy: Boolean, onCommand: (unlock: Boolean) -> Uni
                     )
                 }
             }
-            if (busy) {
+            if (sending != null) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(22.dp),
                     strokeWidth = 2.dp,
                     color = if (onLight) HomeColors.LabelDark else HomeColors.Label,
                 )
-            } else if (locked == true && lock.allowUnlock) {
-                PillAction("Unlock", background = HomeColors.TileRaised, color = HomeColors.Label) {
-                    confirmUnlock = true
+            } else {
+                // There is always something to press: both when the state is unknown.
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (locked != true) {
+                        PillAction("Lock", background = HomeColors.Locked, color = Color.White) { onCommand(false) }
+                    }
+                    if (locked != false && lock.allowUnlock) {
+                        PillAction("Unlock", background = HomeColors.TileRaised, color = HomeColors.Label) {
+                            confirmUnlock = true
+                        }
+                    }
                 }
-            } else if (locked == false) {
-                PillAction("Lock", background = HomeColors.Locked, color = Color.White) { onCommand(false) }
             }
         }
     }
@@ -532,6 +534,54 @@ private fun AirLine(zone: HouseZone, onLight: Boolean) {
 
 // --- Room controls (bottom sheet) ---------------------------------------------
 
+/** Starts a warm-up, or says how far along it is and stops it. */
+@Composable
+private fun WarmUpRow(
+    warmUp: WarmUp?,
+    firstF: Int?,
+    targetF: Int,
+    enabled: Boolean,
+    onWarmUp: (Boolean) -> Unit,
+) {
+    val unit = LocalTempUnit.current
+    val target = setTemp(targetF, unit)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(HomeColors.TileRaised)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (warmUp != null) "Warming up" else "Warm up first",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (warmUp != null) HomeColors.Heat else HomeColors.Label,
+            )
+            Text(
+                when {
+                    warmUp == null -> "${setTemp(firstF ?: targetF, unit)} for half an hour, then slowly down to $target over 2 hours"
+                    warmUp.holdsUntil * 1000 > System.currentTimeMillis() ->
+                        "Eases down from ${timeOf(warmUp.holdsUntil)}, at $target by ${timeOf(warmUp.endsAt)}"
+                    else -> "Easing down to $target by ${timeOf(warmUp.endsAt)}"
+                },
+                fontSize = 13.sp,
+                color = HomeColors.Secondary,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        if (!enabled) {
+            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = HomeColors.Label)
+        } else if (warmUp != null) {
+            PillAction("Stop", background = HomeColors.Tile, color = HomeColors.Label) { onWarmUp(false) }
+        } else {
+            PillAction("Start", background = HomeColors.Heat, color = Color.White) { onWarmUp(true) }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RoomSheet(
@@ -543,6 +593,11 @@ fun RoomSheet(
     maxTargetF: Int,
     /** "heat" or "cool": which way the whole house runs. */
     direction: String?,
+    /** What a warm-up would heat the room to first; null when there is none to offer. */
+    warmUpFirstF: Int?,
+    /** A change to the room is on its way. */
+    busy: Boolean,
+    onWarmUp: (Boolean) -> Unit,
     onMode: (RoomMode) -> Unit,
     onNudge: (Int) -> Unit,
     onResume: () -> Unit,
@@ -605,9 +660,10 @@ fun RoomSheet(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                val low = bandTemp(targetF - bandHalfWidthF, unit)
-                val high = bandTemp(targetF + bandHalfWidthF, unit)
-                val target = setTemp(targetF, unit)
+                val aimF = zone.warmUp?.targetTempF ?: targetF
+                val low = bandTemp(aimF - bandHalfWidthF, unit)
+                val high = bandTemp(aimF + bandHalfWidthF, unit)
+                val target = setTemp(aimF, unit)
                 Text(
                     when {
                         !hasMonitor && direction == "cool" ->
@@ -620,22 +676,32 @@ fun RoomSheet(
                     color = HomeColors.Secondary,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
+                if (zone.warmUp != null || warmUpFirstF != null) {
+                    Spacer(Modifier.height(20.dp))
+                    WarmUpRow(zone.warmUp, warmUpFirstF, targetF, enabled = zone.connected && !busy, onWarmUp)
+                }
             }
 
             if (zone.pausedByKumo) {
+                val saved = zone.settings.roomMode
                 Spacer(Modifier.height(20.dp))
                 Notice(
-                    "Changed in the Kumo app or on the remote. OA leaves this room alone until you change it here.",
+                    "Someone changed this room with its remote or the Kumo app, so it stays that way " +
+                        "until you change it here.",
                     HomeColors.Heat,
                 )
-                TextButton(onClick = onResume) {
-                    Text("Let OA run it", color = HomeColors.Heat, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = { onMode(saved) }) {
+                    Text(
+                        if (saved == RoomMode.Off) "Turn it off" else "Go back to ${setTemp(zone.settings.targetTempF, unit)}",
+                        color = HomeColors.Heat,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
             zone.manualHoldUntil?.let { until ->
                 Spacer(Modifier.height(20.dp))
                 Notice(
-                    "Paused after a change in the Kumo app, until ${timeOf(until)}.",
+                    "Set from the web page. Back to automatic at ${timeOf(until)}.",
                     HomeColors.Heat,
                 )
                 TextButton(onClick = onResume) {
