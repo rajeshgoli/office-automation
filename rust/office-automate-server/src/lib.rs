@@ -19,6 +19,7 @@ pub mod lan;
 pub mod migration;
 pub mod mqtt;
 pub mod philips;
+pub mod plugs;
 pub mod policy;
 pub mod pollen;
 pub mod presence;

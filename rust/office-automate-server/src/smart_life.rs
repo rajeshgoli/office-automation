@@ -10,6 +10,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::Duration,
 };
 
 use aes_gcm::{
@@ -27,6 +28,11 @@ use sha2::Sha256;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
+use crate::{
+    config::SmartLifeSwitchConfig,
+    hubspace::{Plug, PlugControl},
+};
+
 /// Shared Home Assistant Tuya integration identifier. Not a secret, but a
 /// third-party constant that has changed before, so it lives in config with
 /// this value as the default.
@@ -36,6 +42,14 @@ const DEFAULT_AUTH_FILE: &str = ".office-automate/tuya-sharing-auth.json";
 const SCENE_TRIGGER_PATH: &str = "/v1.0/m/scene/ha/trigger";
 const SCENE_LIST_PATH: &str = "/v1.0/m/scene/ha/home/scenes";
 const DEVICE_DETAIL_PATH: &str = "/v1.0/m/life/ha/devices/detail";
+const HOME_DEVICES_PATH: &str = "/v1.0/m/life/ha/home/devices";
+
+/// The on/off codes of Tuya's switches and lights, whole device first.
+const SWITCH_CODES: &[&str] = &["switch", "switch_1", "switch_led"];
+
+/// Every call holds `AUTH_CACHE_LOCK`, so one that never returned would stop
+/// the ERV, the blinds and the switches together.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Serializes the whole load -> refresh -> save cycle across every caller in
 /// the process. See the module docs for why this is not optional.
@@ -64,7 +78,10 @@ pub struct SmartLifeClient {
 impl SmartLifeClient {
     pub fn new(client_id: impl Into<String>, auth_file: PathBuf) -> Self {
         Self {
-            http: Client::new(),
+            http: Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .unwrap_or_default(),
             client_id: client_id.into(),
             auth_file,
         }
@@ -119,6 +136,36 @@ impl SmartLifeClient {
                     .map(str::to_string)
             })
             .collect())
+    }
+
+    /// Every device in a home, raw.
+    pub async fn home_devices(&self, home_id: &str) -> Result<Vec<Value>> {
+        let result = self
+            .get(HOME_DEVICES_PATH, Some(json!({"homeId": home_id})))
+            .await?;
+        device_list(&result).ok_or_else(|| anyhow!("Smart Life device list is not a list"))
+    }
+
+    /// The named devices, raw, as the cloud last heard from them.
+    pub async fn devices(&self, device_ids: &[&str]) -> Result<Vec<Value>> {
+        let result = self
+            .get(
+                DEVICE_DETAIL_PATH,
+                Some(json!({"devIds": device_ids.join(",")})),
+            )
+            .await?;
+        device_list(&result).ok_or_else(|| anyhow!("Smart Life device detail is not a list"))
+    }
+
+    /// Write one status code on a device.
+    pub async fn send_command(&self, device_id: &str, code: &str, value: Value) -> Result<()> {
+        self.post(
+            &format!("/v1.1/m/thing/{device_id}/commands"),
+            None,
+            Some(json!({"commands": [{"code": code, "value": value}]})),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Read a device's cloud status codes. The sharing API exposes only the
@@ -385,28 +432,75 @@ struct SmartLifeApiEnvelope {
     msg: Option<Value>,
 }
 
-/// Pull the status codes for one device out of a `devices/detail` result. The
-/// endpoint answers with a bare list, or a wrapper object, depending on how
-/// many devices were asked for, so both shapes are accepted.
-fn device_status_codes(result: &Value, device_id: &str) -> Option<Value> {
-    let devices = match result {
-        Value::Array(devices) => devices.clone(),
-        Value::Object(object) => ["devices", "list", "data"]
-            .iter()
-            .find_map(|key| object.get(*key).and_then(Value::as_array).cloned())
-            .unwrap_or_else(|| vec![result.clone()]),
-        _ => return None,
-    };
-
-    devices
-        .into_iter()
-        .find(|device| {
-            ["id", "devId", "device_id"]
+/// The devices in a `devices/detail` or `home/devices` result. The endpoint
+/// answers with a bare list, or a wrapper object, depending on how many
+/// devices were asked for, so both shapes are accepted.
+fn device_list(result: &Value) -> Option<Vec<Value>> {
+    match result {
+        Value::Array(devices) => Some(devices.clone()),
+        Value::Object(object) => Some(
+            ["devices", "list", "data"]
                 .iter()
-                .filter_map(|key| device.get(*key).and_then(Value::as_str))
-                .any(|value| value == device_id)
-        })
+                .find_map(|key| object.get(*key).and_then(Value::as_array).cloned())
+                .unwrap_or_else(|| vec![result.clone()]),
+        ),
+        _ => None,
+    }
+}
+
+/// The id of a raw device.
+pub fn device_id(device: &Value) -> Option<&str> {
+    ["id", "devId", "device_id"]
+        .iter()
+        .find_map(|key| device.get(*key).and_then(Value::as_str))
+}
+
+/// Pull the status codes for one device out of a `devices/detail` result.
+fn device_status_codes(result: &Value, id: &str) -> Option<Value> {
+    device_list(result)?
+        .into_iter()
+        .find(|device| device_id(device) == Some(id))
         .and_then(|device| device.get("status").cloned())
+}
+
+/// The configured switches among raw devices, in config order. One the cloud
+/// does not return, or that has no on/off code, is left out.
+pub fn select_switches(devices: &[Value], switches: &[SmartLifeSwitchConfig]) -> Vec<Plug> {
+    switches
+        .iter()
+        .filter_map(|wanted| {
+            let id = wanted.device_id.trim();
+            let device = devices
+                .iter()
+                .find(|device| device_id(device) == Some(id))?;
+            let status = device.get("status")?;
+            let (code, on) = SWITCH_CODES
+                .iter()
+                .find_map(|code| Some((*code, status_code_value(status, code)?.as_bool()?)))?;
+            let name = [
+                Some(wanted.name.as_str()),
+                device.get("name").and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .unwrap_or("Switch");
+            Some(Plug {
+                id: id.chars().filter(char::is_ascii_alphanumeric).collect(),
+                name: name.to_string(),
+                on: Some(on),
+                available: device
+                    .get("online")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                control: PlugControl::SmartLife {
+                    device_id: id.to_string(),
+                    code: code.to_string(),
+                },
+            })
+        })
+        .collect()
 }
 
 /// Read one status code out of the `status` payload. It arrives either as a
@@ -690,5 +784,45 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let path = temp_dir.path().join("auth.json");
         ensure_cache_directory_is_writable(&path).expect("writable temp dir");
+    }
+
+    fn switch_config(name: &str, device_id: &str) -> SmartLifeSwitchConfig {
+        SmartLifeSwitchConfig {
+            name: name.into(),
+            device_id: device_id.into(),
+        }
+    }
+
+    #[test]
+    fn configured_switches_are_read_in_order() {
+        let devices = vec![
+            json!({"id": "a1", "name": "Wall light", "online": true,
+                "status": [{"code": "countdown_1", "value": 0}, {"code": "switch_1", "value": true}]}),
+            json!({"id": "b2", "name": "Lamp", "online": false,
+                "status": [{"code": "switch_led", "value": false}]}),
+            json!({"id": "c3", "name": "Bridge", "online": true, "status": null}),
+        ];
+        let switches = select_switches(
+            &devices,
+            &[
+                switch_config("Reading lamp", "b2"),
+                switch_config("Bridge", "c3"),
+                switch_config("Gone", "zz"),
+                switch_config("", "a1"),
+            ],
+        );
+        assert_eq!(switches.len(), 2);
+        assert_eq!(switches[0].name, "Reading lamp");
+        assert_eq!(switches[0].on, Some(false));
+        assert!(!switches[0].available);
+        assert_eq!(switches[1].name, "Wall light");
+        assert_eq!(switches[1].on, Some(true));
+        assert_eq!(
+            switches[1].control,
+            PlugControl::SmartLife {
+                device_id: "a1".into(),
+                code: "switch_1".into()
+            }
+        );
     }
 }

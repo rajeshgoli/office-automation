@@ -796,12 +796,25 @@ pub struct SmartLifeConfig {
     /// Shared Home Assistant Tuya integration identifier. Not a secret, but it
     /// has changed before and should not need a rebuild to track.
     pub client_id: String,
+    /// Tuya switches, such as a wall light, the apps show with the smart
+    /// plugs, in this order.
+    pub switches: Vec<SmartLifeSwitchConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SmartLifeSwitchConfig {
+    /// What the apps call it; empty keeps the Smart Life name.
+    pub name: String,
+    /// The device id, as `smoke smart-life` lists it.
+    pub device_id: String,
 }
 
 impl Default for SmartLifeConfig {
     fn default() -> Self {
         Self {
             client_id: crate::smart_life::DEFAULT_CLIENT_ID.to_string(),
+            switches: Vec::new(),
         }
     }
 }

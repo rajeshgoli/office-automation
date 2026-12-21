@@ -41,12 +41,13 @@ use crate::{
     db::{self, HomeActionRow, HomeHistoryPoint, HomeSensorRow},
     garage::{ConfirmNeeded, Garage, GarageAction, GarageDoor},
     home_alerts::{self, AlertInputs, DoorInput, HomeAlert, MonitorInput, RoomInput},
-    hubspace::{HubspaceClient, Plug},
+    hubspace::Plug,
     hvac::{
         HvacControlMode, HvacModeCommand, parse_kumo_adapter_status, read_kumo_site_zones,
         send_kumo_zone_command,
     },
     philips::{LockStatus, PhilipsClient},
+    plugs::PlugClients,
     pollen::{self, PollenToday},
     qingping::{QingpingReading, normalize_device_mac, payload_battery, payload_sample_timestamp},
 };
@@ -648,8 +649,8 @@ pub struct HomeState {
     door_lock: Option<Arc<PhilipsClient>>,
     /// Serializes lock commands.
     door_lock_commands: Arc<AsyncMutex<()>>,
-    /// Smart plugs, when `hubspace` is configured.
-    plugs: Option<Arc<HubspaceClient>>,
+    /// Smart plugs and switches, when any are configured.
+    plugs: Option<Arc<PlugClients>>,
     /// The garage door, when `home.garage.topic_prefix` is set.
     garage: Option<Arc<Garage>>,
     /// Unix seconds the server started; a monitor never heard from counts as
@@ -769,7 +770,7 @@ impl HomeState {
             command_lock: Arc::new(AsyncMutex::new(())),
             door_lock: door_lock_client(&config.home),
             door_lock_commands: Arc::new(AsyncMutex::new(())),
-            plugs: plugs_client(&config.home),
+            plugs: PlugClients::from_config(config).map(Arc::new),
             garage: config.home.garage.enabled().then(|| {
                 Arc::new(Garage::new(
                     &config.home.garage.name,
@@ -1399,23 +1400,19 @@ impl HomeState {
         self.plugs.is_some()
     }
 
-    /// Reads the plugs from the HubSpace cloud.
+    /// Reads the plugs from their clouds. A cloud that fails keeps what it
+    /// last said and does not hold back the other's plugs.
     pub async fn refresh_plugs(&self) {
-        let Some(client) = self.plugs.clone() else {
+        let Some(clients) = self.plugs.clone() else {
             return;
         };
-        let result = client.plugs().await;
-        let mut inner = self.write();
-        match result {
-            Ok(plugs) => {
-                inner.plugs = plugs;
-                inner.plugs_error = None;
-            }
-            Err(error) => {
-                tracing::warn!("smart plug poll failed: {error:#}");
-                inner.plugs_error = Some(format!("{error:#}"));
-            }
+        let read = clients.read().await;
+        if let Some(error) = &read.error {
+            tracing::warn!("smart plug poll failed: {error}");
         }
+        let mut inner = self.write();
+        inner.plugs = read.merge(&inner.plugs);
+        inner.plugs_error = read.error;
     }
 
     pub fn has_garage(&self) -> bool {
@@ -1488,21 +1485,22 @@ impl HomeState {
 
     /// Turns a plug on or off from the apps. Never called by automation.
     pub async fn command_plug(&self, id: &str, on: bool, requested_by: &str) -> Result<()> {
-        let client = self
+        let clients = self
             .plugs
             .clone()
             .ok_or_else(|| anyhow!("no smart plugs are configured"))?;
         let known = self.read().plugs.iter().find(|plug| plug.id == id).cloned();
         let plug = match known {
             Some(plug) => plug,
-            None => client
-                .plugs()
-                .await?
+            None => clients
+                .read()
+                .await
+                .merge(&[])
                 .into_iter()
                 .find(|plug| plug.id == id)
                 .ok_or_else(|| anyhow!("no smart plug {id}"))?,
         };
-        let result = client.set_power(&plug, on).await;
+        let result = clients.set_power(&plug, on).await;
         let action = if on { "on" } else { "off" };
         let row = HomeActionRow {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -2332,19 +2330,6 @@ const LOCK_CONFIRM_INTERVAL_SECONDS: u64 = 5;
 /// How long the lock gets to report a state OA commanded.
 const LOCK_REPORT_SECONDS: f64 = 60.0;
 const PLUG_CONFIRM_DELAY_SECONDS: u64 = 5;
-
-fn plugs_client(config: &HomeConfig) -> Option<Arc<HubspaceClient>> {
-    if !config.enabled || !config.hubspace.is_configured() {
-        return None;
-    }
-    match HubspaceClient::new(&config.hubspace) {
-        Ok(client) => Some(Arc::new(client)),
-        Err(error) => {
-            tracing::warn!("smart plugs disabled: {error:#}");
-            None
-        }
-    }
-}
 
 /// Polls the smart plugs' state.
 pub fn start_plug_poll(home: HomeState) -> Option<JoinHandle<()>> {

@@ -1,13 +1,14 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
 
 use crate::{
     artifacts::{ARTIFACT_MAX_SIZE_BYTES, ArtifactStore, ArtifactUploadPolicy},
     blinds,
     config::AppConfig,
-    db, device, edge, erv, home, http, hubspace, hvac, migration, presence, telemetry,
+    db, device, edge, erv, home, http, hubspace, hvac, migration, presence, smart_life, telemetry,
     validation::{
         self, CutoverValidationOptions, MqttCutoverStrategy, MqttRollbackState,
         RestoreVerification, RollbackValidationOptions, SecurityValidationOptions,
@@ -179,6 +180,9 @@ pub enum SmokeTarget {
     BlindsOpen,
     /// List the devices on the HubSpace account (read-only).
     Hubspace,
+    /// List the devices in the Smart Life home, with the ids
+    /// `smart_life.switches` takes (read-only).
+    SmartLife,
     /// List the house's Kumo zones with mode and setpoints (read-only).
     HomeZones,
 }
@@ -722,12 +726,36 @@ async fn run_smoke(config: &AppConfig, target: Option<SmokeTarget>) -> Result<()
                 }
                 for plug in hubspace::select_plugs(&devices, &config.home.hubspace) {
                     println!(
-                        "  plug shown: {} on={:?} available={} switches={}/{}",
-                        plug.name,
-                        plug.on,
-                        plug.available,
-                        plug.function_class,
-                        plug.function_instance.as_deref().unwrap_or("-")
+                        "  plug shown: {} on={:?} available={} {:?}",
+                        plug.name, plug.on, plug.available, plug.control
+                    );
+                }
+            }
+            SmokeTarget::SmartLife => {
+                let home_id = config
+                    .erv
+                    .smart_life_home_id()
+                    .or(config.blinds.smart_life_home_id.as_deref())
+                    .ok_or_else(|| anyhow!("erv.smart_life_home_id is not configured"))?;
+                let client = smart_life::SmartLifeClient::new(
+                    config.smart_life.client_id.clone(),
+                    smart_life::auth_file_or_default(config.erv.smart_life_auth_file.as_ref()),
+                );
+                let devices = client.home_devices(home_id).await?;
+                println!("Smart Life devices OK: {}", devices.len());
+                for device in &devices {
+                    println!(
+                        "  {} | id={} | online={} | status={}",
+                        device.get("name").and_then(Value::as_str).unwrap_or("?"),
+                        smart_life::device_id(device).unwrap_or("?"),
+                        device.get("online").unwrap_or(&Value::Null),
+                        device.get("status").unwrap_or(&Value::Null),
+                    );
+                }
+                for switch in smart_life::select_switches(&devices, &config.smart_life.switches) {
+                    println!(
+                        "  switch shown: {} on={:?} available={} {:?}",
+                        switch.name, switch.on, switch.available, switch.control
                     );
                 }
             }
@@ -763,6 +791,7 @@ fn smoke_targets(target: Option<SmokeTarget>) -> &'static [SmokeTarget] {
         Some(SmokeTarget::BlindsClose) => &[SmokeTarget::BlindsClose],
         Some(SmokeTarget::BlindsOpen) => &[SmokeTarget::BlindsOpen],
         Some(SmokeTarget::Hubspace) => &[SmokeTarget::Hubspace],
+        Some(SmokeTarget::SmartLife) => &[SmokeTarget::SmartLife],
         Some(SmokeTarget::HomeZones) => &[SmokeTarget::HomeZones],
         None => &[SmokeTarget::Erv, SmokeTarget::Hvac, SmokeTarget::Presence],
     }
