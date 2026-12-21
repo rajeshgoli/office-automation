@@ -44,15 +44,26 @@ pub struct Plug {
     pub name: String,
     pub on: Option<bool>,
     pub available: bool,
-    /// The metadevice id commands go to.
     #[serde(skip)]
-    pub metadevice_id: String,
-    /// The function written to switch it: `power` or `toggle`, and its
-    /// instance.
-    #[serde(skip)]
-    pub function_class: String,
-    #[serde(skip)]
-    pub function_instance: Option<String>,
+    pub control: PlugControl,
+}
+
+/// Which cloud switches a plug, and what is written there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlugControl {
+    Hubspace {
+        /// The metadevice id commands go to.
+        metadevice_id: String,
+        /// The function written to switch it: `power` or `toggle`, and its
+        /// instance.
+        function_class: String,
+        function_instance: Option<String>,
+    },
+    SmartLife {
+        device_id: String,
+        /// The status code that is its on/off.
+        code: String,
+    },
 }
 
 /// One line per device on the account, for the smoke test.
@@ -131,17 +142,20 @@ impl HubspaceClient {
     }
 
     /// Turns a plug on or off.
-    pub async fn set_power(&self, plug: &Plug, on: bool) -> Result<()> {
+    pub async fn set_power(
+        &self,
+        metadevice_id: &str,
+        function_class: &str,
+        function_instance: Option<&str>,
+        on: bool,
+    ) -> Result<()> {
         let (bearer, account_id) = self.bearer().await?;
-        let url = format!(
-            "{API_BASE}/v1/accounts/{account_id}/metadevices/{}/state",
-            plug.metadevice_id
-        );
+        let url = format!("{API_BASE}/v1/accounts/{account_id}/metadevices/{metadevice_id}/state");
         let body = json!({
-            "metadeviceId": plug.metadevice_id,
+            "metadeviceId": metadevice_id,
             "values": [{
-                "functionClass": plug.function_class,
-                "functionInstance": plug.function_instance,
+                "functionClass": function_class,
+                "functionInstance": function_instance,
                 "value": if on { "on" } else { "off" },
                 "lastUpdateTime": unix_millis(),
             }],
@@ -422,16 +436,18 @@ fn plug_from_device(device: &Value) -> Option<Plug> {
             .to_string(),
         on,
         available,
-        function_class: power
-            .and_then(|value| value.get("functionClass"))
-            .and_then(Value::as_str)
-            .unwrap_or("power")
-            .to_string(),
-        function_instance: power
-            .and_then(|value| value.get("functionInstance"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        metadevice_id,
+        control: PlugControl::Hubspace {
+            function_class: power
+                .and_then(|value| value.get("functionClass"))
+                .and_then(Value::as_str)
+                .unwrap_or("power")
+                .to_string(),
+            function_instance: power
+                .and_then(|value| value.get("functionInstance"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            metadevice_id,
+        },
     })
 }
 
@@ -549,6 +565,14 @@ mod tests {
         })
     }
 
+    fn whole_plug(id: &str) -> PlugControl {
+        PlugControl::Hubspace {
+            metadevice_id: id.into(),
+            function_class: "power".into(),
+            function_instance: None,
+        }
+    }
+
     #[test]
     fn plugs_are_outlets_and_switches_with_their_power() {
         let devices = vec![
@@ -559,12 +583,10 @@ mod tests {
         let plugs = select_plugs(&devices, &HubspaceConfig::default());
         assert_eq!(plugs.len(), 1);
         assert_eq!(plugs[0].id, "a1b2");
-        assert_eq!(plugs[0].metadevice_id, "a1-b2");
         assert_eq!(plugs[0].name, "Lamp");
         assert_eq!(plugs[0].on, Some(true));
         assert!(plugs[0].available);
-        assert_eq!(plugs[0].function_class, "power");
-        assert_eq!(plugs[0].function_instance, None);
+        assert_eq!(plugs[0].control, whole_plug("a1-b2"));
     }
 
     #[test]
@@ -576,8 +598,7 @@ mod tests {
             {"functionClass": "toggle", "functionInstance": "outlet-2", "value": "on"},
         ]);
         let plugs = select_plugs(&[plug], &HubspaceConfig::default());
-        assert_eq!(plugs[0].function_class, "power");
-        assert_eq!(plugs[0].function_instance, None);
+        assert_eq!(plugs[0].control, whole_plug("m"));
         assert_eq!(plugs[0].on, Some(false));
     }
 

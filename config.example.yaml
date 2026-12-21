@@ -77,6 +77,11 @@ smart_life:
   # Shared Home Assistant Tuya integration identifier. Not a secret, but it has
   # changed before; overriding it here avoids needing a rebuild to track it.
   client_id: "HA_3y9q4ak7g4ephrvke"
+  # Tuya switches the house apps show with the smart plugs. List the device
+  # ids with `office-automate-server smoke --config config.yaml smart-life`.
+  # switches:
+  #   - name: "Lamp"          # empty keeps the Smart Life name
+  #     device_id: "your_switch_tuya_device_id"
 
 # Tuya smart blinds over the office window. This is independent of the
 # window open/closed contact sensor.
