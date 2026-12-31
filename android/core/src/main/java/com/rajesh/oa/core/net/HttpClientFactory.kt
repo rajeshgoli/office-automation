@@ -77,7 +77,7 @@ class HttpClientFactory(
                 }
         }
 
-        return builder.build()
+        return builder.build().preferHybridTls()
     }
 
     private fun loadClientCertificate(
