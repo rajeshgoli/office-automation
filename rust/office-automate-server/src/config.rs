@@ -569,6 +569,13 @@ impl CloudflareAccessConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct YoLinkMqttTls {
+    pub client_cert: PathBuf,
+    pub client_key: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct YoLinkConfig {
     pub uaid: String,
@@ -576,6 +583,7 @@ pub struct YoLinkConfig {
     pub http_url: String,
     pub mqtt_host: String,
     pub mqtt_port: u16,
+    pub mqtt_tls: Option<YoLinkMqttTls>,
     pub reconnect_delay_seconds: u64,
 }
 
@@ -593,6 +601,7 @@ impl Default for YoLinkConfig {
             http_url: "https://api.yosmart.com".to_string(),
             mqtt_host: "api.yosmart.com".to_string(),
             mqtt_port: 8003,
+            mqtt_tls: None,
             reconnect_delay_seconds: 5,
         }
     }
