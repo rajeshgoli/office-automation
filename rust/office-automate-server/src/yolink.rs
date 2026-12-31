@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::broadcast, task::JoinHandle};
@@ -823,11 +823,12 @@ async fn run_yolink_client_once(
     erv_automation: Option<ErvPolicyCoordinator>,
     device_hook: Option<DeviceIngressHook>,
 ) -> Result<()> {
+    let options = mqtt_options(&config.yolink)?;
     let cloud = YoLinkCloudClient::new(config.yolink.clone());
     let (access_token, home_id) = initialize_yolink_inventory(&cloud, &yolink).await?;
     yolink.restore_from_database(chrono::Local::now().timestamp_millis() as f64 / 1_000.0)?;
     listen_yolink_mqtt(
-        &config.yolink,
+        options,
         &access_token,
         &home_id,
         yolink,
@@ -837,18 +838,52 @@ async fn run_yolink_client_once(
     .await
 }
 
+fn mqtt_options(config: &YoLinkConfig) -> Result<MqttOptions> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+    let mut options = MqttOptions::new(
+        "office-automate-yolink",
+        (config.mqtt_host.as_str(), config.mqtt_port),
+    );
+    // YoLink advertises separate TCP and mutual TLS endpoints. Never retry
+    // a failed certificate load or TLS handshake over the plain transport.
+    match (&config.mqtt_tls, config.mqtt_port) {
+        (None, 8883) => bail!("YoLink port 8883 requires mqtt_tls client credentials"),
+        (None, _) => return Ok(options),
+        (Some(_), 8003) => bail!("YoLink mqtt_tls requires the TLS port (normally 8883)"),
+        (Some(tls), _) => {
+            let chain = CertificateDer::pem_file_iter(&tls.client_cert)
+                .context("cannot open YoLink MQTT client certificate")?
+                .collect::<Result<Vec<_>, _>>()
+                .context("invalid YoLink MQTT client certificate")?;
+            if chain.is_empty() {
+                bail!("empty YoLink MQTT client certificate chain");
+            }
+            let key = PrivateKeyDer::from_pem_file(&tls.client_key)
+                .context("cannot load YoLink MQTT client key")?;
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .context("invalid YoLink MQTT client identity")?;
+            options.set_transport(Transport::tls_with_config(client.into()));
+        }
+    }
+    Ok(options)
+}
+
 async fn listen_yolink_mqtt(
-    config: &YoLinkConfig,
+    mut options: MqttOptions,
     access_token: &str,
     home_id: &str,
     yolink: YoLinkState,
     erv_automation: Option<ErvPolicyCoordinator>,
     device_hook: Option<DeviceIngressHook>,
 ) -> Result<()> {
-    let mut options = MqttOptions::new(
-        "office-automate-yolink",
-        (config.mqtt_host.as_str(), config.mqtt_port),
-    );
     options.set_credentials(access_token, "");
     options.set_keep_alive(30);
 
@@ -962,6 +997,7 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
+
     use crate::{
         config::{
             ErvConfig, MitsubishiConfig, OrchestratorConfig, PresenceConfig, QingpingConfig,
@@ -976,6 +1012,76 @@ mod tests {
     use anyhow::Result;
     use chrono::TimeZone;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn mqtt_legacy_transport_and_tls_port_guard() {
+        let mut config = YoLinkConfig::default();
+        assert_eq!(config.mqtt_port, 8003);
+        assert!(matches!(
+            mqtt_options(&config).unwrap().transport(),
+            Transport::Tcp
+        ));
+        config.mqtt_port = 8883;
+        assert!(mqtt_options(&config).is_err());
+    }
+
+    #[test]
+    fn mqtt_tls_requires_complete_identity_and_never_downgrades() {
+        assert!(serde_yaml::from_str::<YoLinkConfig>("mqtt_tls: {client_cert: missing}").is_err());
+        let mut config: YoLinkConfig =
+            serde_yaml::from_str("mqtt_tls: {client_cert: missing, client_key: missing}").unwrap();
+        assert!(
+            mqtt_options(&config)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("TLS port")
+        );
+        config.mqtt_port = 8883;
+        assert!(
+            mqtt_options(&config)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cannot open")
+        );
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        config.mqtt_tls.as_mut().unwrap().client_cert = empty.path().to_owned();
+        assert!(
+            mqtt_options(&config)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("empty")
+        );
+    }
+
+    // Use the public fixtures shipped in tokio-rustls 0.26.4 tests/certs.
+    #[test]
+    #[ignore = "set TOKIO_TEST_CERTS to the tokio-rustls tests/certs directory"]
+    fn mqtt_tls_loads_test_identity_and_rejects_invalid_key() {
+        let dir = PathBuf::from(std::env::var_os("TOKIO_TEST_CERTS").unwrap());
+        let mut config = YoLinkConfig {
+            mqtt_port: 8883,
+            mqtt_tls: Some(crate::config::YoLinkMqttTls {
+                client_cert: dir.join("chain.pem"),
+                client_key: dir.join("end.key"),
+            }),
+            ..Default::default()
+        };
+        let Transport::Tls(rumqttc::TlsConfiguration::Rustls(client)) =
+            mqtt_options(&config).unwrap().transport()
+        else {
+            panic!("expected TLS")
+        };
+        assert!(client.client_auth_cert_resolver.has_certs());
+        assert_eq!(
+            client.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        config.mqtt_tls.as_mut().unwrap().client_key = dir.join("root.pem");
+        assert!(mqtt_options(&config).is_err());
+    }
 
     struct FakeErvWriter {
         smoke_results: Mutex<VecDeque<Result<ErvDeviceStatus>>>,
