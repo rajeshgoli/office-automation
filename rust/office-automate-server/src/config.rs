@@ -571,6 +571,8 @@ impl CloudflareAccessConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct YoLinkMqttTls {
+    #[serde(default)]
+    pub auto_renew: bool,
     pub client_cert: PathBuf,
     pub client_key: PathBuf,
 }

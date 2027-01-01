@@ -255,6 +255,14 @@ scripts/security/validate-edge-quarantine.sh \
 
 The validation passes only if the tunnel/edge users can read the material they need, cannot read or traverse controller config/data/repos/telemetry, cannot read or traverse each other's private credentials unless explicitly required, can reach the approved loopback origin, and cannot connect to LAN/RFC1918 endpoints that the control user can reach.
 
+## YoLink MQTT certificate renewal
+
+For an existing YoLink mutual TLS connection, set `yolink.mqtt_tls.auto_renew` to `true` and restart the controller. Renewal is off by default. It requires the HTTPS API, `openssl` on the controller's PATH, the original unencrypted PEM key, and a separate regular PEM certificate file in a private, writable directory. [YoLink requires the original key for subsequent requests](https://doc.yosmart.com/docs/account/Home/). Keep a secure backup of that key.
+
+The controller checks at startup and every 24 hours. With 30 days or less remaining, it requests a 180-day certificate using a locally signed CSR. It checks validity and key matching, then tests a separate clean MQTT connection without subscribing or publishing. Only after broker acceptance does it atomically replace the certificate. The active subscription stays up and the next connection loads the new file.
+
+Check the controller log for `YoLink MQTT certificate checked` or `YoLink MQTT client certificate renewed`. Failures log a warning, keep the installed files in place and retry in six hours. If failures persist, check file permissions, broker access, and the certificate dates before expiration. To resume manual management, remove only `auto_renew` and restart the controller. Remove that field before reverting to a build without renewal support.
+
 ## Qingping MQTT
 
 `com.office-automate.server` owns the embedded MQTT broker for Qingping. Configure the physical Qingping device's Private Access MQTT host to the primary host LAN address and port from `qingping.mqtt_broker` and `qingping.mqtt_port`. The Rust server subscribes to `qingping/<device_mac>/up` and publishes interval commands to `qingping/<device_mac>/down`; no separate MQTT bridge or legacy broker is part of the target deployment.
