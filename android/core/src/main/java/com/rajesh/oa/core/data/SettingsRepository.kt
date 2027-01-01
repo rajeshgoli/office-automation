@@ -24,6 +24,7 @@ import java.security.cert.X509Certificate
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
 class SettingsRepository(private val context: Context) {
+    internal val applicationContext: Context get() = context.applicationContext
 
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_url")

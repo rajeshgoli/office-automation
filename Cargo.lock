@@ -1934,6 +1934,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
+ "aws-lc-rs",
  "axum 0.8.9",
  "base64 0.22.1",
  "chrono",
@@ -1941,6 +1942,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hmac 0.12.1",
+ "http-body-util",
  "ipnet",
  "jsonwebtoken",
  "md5",
