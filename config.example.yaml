@@ -5,12 +5,14 @@
 yolink:
   uaid: "your_uaid"
   secret_key: "your_secret_key"
-  # Optional YoLink mutual TLS. Enable all four lines together using existing
-  # PEM files and a broker with a publicly trusted certificate. No TCP retry.
+  # Optional YoLink mutual TLS. Use both PEM files and the TLS port.
+  # Requires a publicly trusted broker certificate. No plaintext retry.
   # mqtt_port: 8883
   # mqtt_tls:
   #   client_cert: /absolute/path/to/client-chain.pem
   #   client_key: /absolute/path/to/client-key.pem
+  #   # Set true for daily checks and same-key renewal within 30 days of expiry.
+  #   auto_renew: false
 
 # Qingping Air Monitor (get from developer.qingping.co after setting up Private Access Config)
 qingping:

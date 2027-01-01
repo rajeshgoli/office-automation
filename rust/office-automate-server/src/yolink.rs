@@ -1,3 +1,5 @@
+mod renewal;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -553,15 +555,24 @@ impl YoLinkCloudClient {
             .ok_or_else(|| anyhow!("YoLink auth response missing access_token"))
     }
 
-    async fn api_call(&self, access_token: &str, method: &str) -> Result<Value> {
+    async fn api_call(
+        &self,
+        access_token: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value> {
+        let mut request = json!({
+            "method": method,
+            "time": chrono::Utc::now().timestamp_millis(),
+        });
+        if let Some(params) = params {
+            request["params"] = params;
+        }
         let response: Value = self
             .http
             .post(format!("{}/open/yolink/v2/api", self.config.http_url))
             .bearer_auth(access_token)
-            .json(&json!({
-                "method": method,
-                "time": chrono::Utc::now().timestamp_millis(),
-            }))
+            .json(&request)
             .send()
             .await
             .with_context(|| format!("failed to call YoLink API method {method}"))?
@@ -572,18 +583,26 @@ impl YoLinkCloudClient {
             .with_context(|| format!("failed to decode YoLink API method {method} response"))?;
 
         if response.get("code").and_then(Value::as_str) != Some("000000") {
-            bail!("YoLink API method {method} returned error: {response}");
+            bail!("YoLink API rejected {method}");
         }
 
         Ok(response)
     }
 
     pub async fn get_home_id(&self, access_token: &str) -> Result<String> {
-        parse_home_id(&self.api_call(access_token, "Home.getGeneralInfo").await?)
+        parse_home_id(
+            &self
+                .api_call(access_token, "Home.getGeneralInfo", None)
+                .await?,
+        )
     }
 
     pub async fn get_devices(&self, access_token: &str) -> Result<Vec<YoLinkDevice>> {
-        parse_devices(&self.api_call(access_token, "Home.getDeviceList").await?)
+        parse_devices(
+            &self
+                .api_call(access_token, "Home.getDeviceList", None)
+                .await?,
+        )
     }
 }
 
@@ -801,19 +820,23 @@ pub fn start_yolink_client(
 
     let config = config.clone();
     Some(tokio::spawn(async move {
-        loop {
-            if let Err(error) = run_yolink_client_once(
-                &config,
-                yolink.clone(),
-                erv_automation.clone(),
-                device_hook.clone(),
-            )
-            .await
-            {
-                tracing::warn!("YoLink client stopped: {error:#}");
+        let subscriber = async {
+            loop {
+                if let Err(error) = run_yolink_client_once(
+                    &config,
+                    yolink.clone(),
+                    erv_automation.clone(),
+                    device_hook.clone(),
+                )
+                .await
+                {
+                    tracing::warn!("YoLink client stopped: {error:#}");
+                }
+                tokio::time::sleep(reconnect_delay(&config.yolink)).await;
             }
-            tokio::time::sleep(reconnect_delay(&config.yolink)).await;
-        }
+        };
+        // Keep the daily check independent of both long-lived sessions and reconnects.
+        tokio::join!(subscriber, renewal::run(&config.yolink));
     }))
 }
 
@@ -1064,6 +1087,7 @@ mod tests {
         let mut config = YoLinkConfig {
             mqtt_port: 8883,
             mqtt_tls: Some(crate::config::YoLinkMqttTls {
+                auto_renew: false,
                 client_cert: dir.join("chain.pem"),
                 client_key: dir.join("end.key"),
             }),
