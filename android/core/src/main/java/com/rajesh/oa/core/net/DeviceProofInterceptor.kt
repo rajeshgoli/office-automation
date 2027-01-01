@@ -9,6 +9,7 @@ import java.security.KeyPair
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 
 // Observe dual signatures only on normal device traffic. Pairing, updates,
@@ -62,17 +63,29 @@ internal class DeviceProofInterceptor(
             else -> return request
         }
 
+        // Bind the device algorithm into both signatures. Keep the original
+        // v1 wire format for P-256 clients, including Home.
+        val (version, algorithm) = when (val publicKey = device.public) {
+            is RSAPublicKey -> {
+                if (publicKey.modulus.bitLength() != 2048 || publicKey.encoded.size != 294) return request
+                "v1-rsa" to "SHA256withRSA"
+            }
+            else -> {
+                if (!publicKey.algorithm.equals("EC", ignoreCase = true)) return request
+                "v1" to "SHA256withECDSA"
+            }
+        }
         val key = loadKey()
         val encoder = Base64.getEncoder()
         val metadata = listOf(
-            "v1", app, (System.currentTimeMillis() / 1000).toString(),
+            version, app, (System.currentTimeMillis() / 1000).toString(),
             encoder.encodeToString(ByteArray(18).also(random::nextBytes)),
             encoder.encodeToString(device.public.encoded), key.publicKey,
         ).joinToString(".")
         val target = path + (url.encodedQuery?.let { "?$it" } ?: "")
         val digest = encoder.encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
         val message = listOf("OA-ANDROID-REQUEST-V1", metadata, request.method, target, digest).joinToString("\n")
-        val signer = Signature.getInstance("SHA256withECDSA")
+        val signer = Signature.getInstance(algorithm)
         signer.initSign(device.private)
         signer.update(message.toByteArray(Charsets.UTF_8))
         val signature = encoder.encodeToString(signer.sign())

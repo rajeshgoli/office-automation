@@ -141,8 +141,14 @@ class HttpClientFactory(
             )
         }
 
-        val device = enrolled?.takeIf { it.algorithm.equals("EC", ignoreCase = true) }
-            ?.let { KeyPair(certificateChain.first().publicKey, it) }
+        // Older Office enrollments used RSA, both in Keystore and in the
+        // legacy PKCS#8 slot. Reuse the key already selected for client TLS.
+        val device = when {
+            privateKey.algorithm.equals("RSA", ignoreCase = true) ||
+                (enrolled != null && enrolled.algorithm.equals("EC", ignoreCase = true)) ->
+                KeyPair(certificateChain.first().publicKey, privateKey)
+            else -> null
+        }
         return ClientCertificate(sslContext.socketFactory, trustManager, device)
     }
 

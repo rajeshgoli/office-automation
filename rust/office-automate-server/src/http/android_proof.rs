@@ -3,7 +3,10 @@
 //! short, and the ML-DSA key is bound to this request only, not enrolled.
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ML_DSA_65, UnparsedPublicKey};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ML_DSA_65, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey,
+    VerificationAlgorithm,
+};
 use axum::{
     body::{Body, HttpBody},
     extract::Request,
@@ -81,7 +84,8 @@ impl Observer {
         ) else {
             return "invalid";
         };
-        if proof.len() > 3200 || signature.len() != 4412 {
+        // The RSA variant carries a 294-byte public key and 256-byte signature.
+        if proof.len() > 3500 || signature.len() != 4412 {
             return "invalid";
         }
         let proof = proof.to_owned();
@@ -124,9 +128,10 @@ fn verify(
     now: i64,
     suffix: &str,
 ) -> Option<([u8; 18], i64)> {
-    let (metadata, ec_signature) = proof.rsplit_once('.')?;
+    let (metadata, device_signature) = proof.rsplit_once('.')?;
     let mut fields = metadata.split('.');
-    if fields.next()? != "v1" || fields.next()? != app {
+    let version = fields.next()?;
+    if fields.next()? != app {
         return None;
     }
     let timestamp = fields.next()?.parse::<i64>().ok()?;
@@ -134,25 +139,36 @@ fn verify(
         return None;
     }
     let nonce = STANDARD.decode(fields.next()?).ok()?.try_into().ok()?;
-    let ec = fields.next()?;
+    let device = fields.next()?;
     let pq = fields.next()?;
-    if fields.next().is_some() || ec.len() != 124 || pq.len() != 2632 || ec_signature.len() > 96 {
+    if fields.next().is_some() || pq.len() != 2632 {
         return None;
     }
+    let device_key = STANDARD.decode(device).ok()?;
+    let device_signature = STANDARD.decode(device_signature).ok()?;
+    // The signed version selects exactly one algorithm. Only accept the
+    // public key and signature sizes used by the two enrollment formats.
+    let algorithm: &dyn VerificationAlgorithm = match version {
+        "v1" if device_key.len() == 91 && device_signature.len() <= 72 => &ECDSA_P256_SHA256_ASN1,
+        "v1-rsa" if device_key.len() == 294 && device_signature.len() == 256 => {
+            &RSA_PKCS1_2048_8192_SHA256
+        }
+        _ => return None,
+    };
 
     // The enrollment record hashes OpenSSL's trimmed, 64-column SPKI PEM.
-    let ec_key = STANDARD.decode(ec).ok()?;
-    if ec_key.len() != 91 {
-        return None;
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for line in device.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).ok()?);
+        pem.push('\n');
     }
-    let (first, rest) = ec.split_at(64); // canonical base64 is ASCII
-    let pem = format!("-----BEGIN PUBLIC KEY-----\n{first}\n{rest}\n-----END PUBLIC KEY-----");
+    pem.push_str("-----END PUBLIC KEY-----");
     if db::fingerprint_public_key(&pem) != fingerprint {
         return None;
     }
     let text = format!("OA-ANDROID-REQUEST-V1\n{metadata}\n{suffix}");
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, ec_key)
-        .verify(text.as_bytes(), &STANDARD.decode(ec_signature).ok()?)
+    UnparsedPublicKey::new(algorithm, device_key)
+        .verify(text.as_bytes(), &device_signature)
         .ok()?;
     let pq_key = STANDARD.decode(pq).ok()?;
     let pq_signature = STANDARD.decode(signature).ok()?;
@@ -226,6 +242,66 @@ mod tests {
             .header(SIGNATURE, headers.next().unwrap())
             .body(body)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_office_signatures_require_the_matching_key_format_and_registration() {
+        // Same Android test source and independent OpenSSL fingerprint as the EC fixture.
+        let mut lines = include_str!("android_rsa_request_fixture.txt").lines();
+        let proof = lines.next().unwrap();
+        let signature = lines.next().unwrap();
+        let fingerprint = Some("186c4671ef6c59f2");
+        let now = 1_798_779_553;
+        let request = |proof: &str, signature: &str| {
+            Request::post("/hvac")
+                .header(DEVICE, proof)
+                .header(SIGNATURE, signature)
+                .body(Body::from("{}"))
+                .unwrap()
+        };
+        let observer = Observer::default();
+        let mut valid = request(proof, signature);
+        assert_eq!(
+            observer.check(&mut valid, "office", ENROLLED, now).await,
+            "invalid"
+        );
+        let mut mislabeled = request(&proof.replacen("v1-rsa.", "v1.", 1), signature);
+        assert_eq!(
+            observer
+                .check(&mut mislabeled, "office", fingerprint, now)
+                .await,
+            "invalid"
+        );
+        let mut wrong_body = request(proof, signature);
+        *wrong_body.body_mut() = Body::from("{ }");
+        assert_eq!(
+            observer
+                .check(&mut wrong_body, "office", fingerprint, now)
+                .await,
+            "invalid"
+        );
+        for key in [DEVICE, SIGNATURE] {
+            let mut corrupted = request(proof, signature);
+            let mut value = corrupted.headers()[key].as_bytes().to_vec();
+            let i = value.len() - 7;
+            value[i] = if value[i] == b'A' { b'B' } else { b'A' };
+            corrupted
+                .headers_mut()
+                .insert(key, HeaderValue::from_bytes(&value).unwrap());
+            assert_eq!(
+                observer
+                    .check(&mut corrupted, "office", fingerprint, now)
+                    .await,
+                "invalid"
+            );
+        }
+        for result in ["verified", "replay"] {
+            assert_eq!(
+                observer.check(&mut valid, "office", fingerprint, now).await,
+                result
+            );
+        }
+        assert_eq!(to_bytes(valid.into_body(), 16).await.unwrap(), "{}");
     }
 
     #[tokio::test]

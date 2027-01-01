@@ -75,7 +75,7 @@ internal class AndroidProofKey private constructor(private val key: MLDSAPrivate
 
 internal object AndroidProofStore {
     // Each app has its own Keystore and no-backup directory. An explicit
-    // re-enrollment with a different EC key gets a separate wrapping key.
+    // re-enrollment with a different device key gets a separate wrapping key.
     @Synchronized
     fun load(directory: File, device: PublicKey): AndroidProofKey {
         val hash = MessageDigest.getInstance("SHA-256").digest(device.encoded)
