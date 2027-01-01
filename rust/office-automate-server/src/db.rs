@@ -908,7 +908,7 @@ fn random_pairing_code() -> String {
         .collect()
 }
 
-fn fingerprint_public_key(public_key: &str) -> String {
+pub(crate) fn fingerprint_public_key(public_key: &str) -> String {
     let digest = Sha256::digest(public_key.as_bytes());
     digest[..8]
         .iter()

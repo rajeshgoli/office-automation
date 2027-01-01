@@ -3,11 +3,13 @@ package com.rajesh.oa.core.net
 import android.util.Log
 import android.util.Base64
 import kotlinx.coroutines.flow.first
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import java.io.ByteArrayInputStream
 import java.net.Socket
 import java.security.KeyFactory
+import java.security.KeyPair
 import java.security.Principal
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -68,8 +70,24 @@ class HttpClientFactory(
                 )
             }
                 .onSuccess { sslConfig ->
-                    sslConfig?.let { (sslSocketFactory, trustManager) ->
+                    sslConfig?.let { (sslSocketFactory, trustManager, device) ->
                         builder.sslSocketFactory(sslSocketFactory, trustManager)
+                        if (includeBearerAuth && device != null) {
+                            val context = settingsRepository.applicationContext
+                            val app = when (context.packageName) {
+                                "com.rajesh.officeclimate" -> "office"
+                                "com.rajesh.home" -> "home"
+                                else -> null
+                            }
+                            val origin = settingsRepository.serverUrl.first().toHttpUrlOrNull()
+                            if (app != null && origin != null) {
+                                builder.addInterceptor(
+                                    DeviceProofInterceptor(origin, app, device) {
+                                        AndroidProofStore.load(context.noBackupFilesDir, device.public)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 .onFailure { error ->
@@ -80,17 +98,24 @@ class HttpClientFactory(
         return builder.build().preferHybridTls()
     }
 
+    private data class ClientCertificate(
+        val socketFactory: SSLSocketFactory,
+        val trustManager: X509TrustManager,
+        val device: KeyPair?,
+    )
+
     private fun loadClientCertificate(
         alias: String,
         certificateChainPem: String,
         legacyPrivateKeyPkcs8: String,
-    ): Pair<SSLSocketFactory, X509TrustManager>? {
+    ): ClientCertificate? {
         val certificateChain = decodeCertificates(certificateChainPem)
         if (certificateChain.isEmpty()) {
             return null
         }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val privateKey = loadPrivateKeyFromStore(keyStore, alias)
+        val enrolled = loadPrivateKeyFromStore(keyStore, alias)
+        val privateKey = enrolled
             ?: decodePrivateKey(legacyPrivateKeyPkcs8)
             ?: return null
 
@@ -116,7 +141,9 @@ class HttpClientFactory(
             )
         }
 
-        return sslContext.socketFactory to trustManager
+        val device = enrolled?.takeIf { it.algorithm.equals("EC", ignoreCase = true) }
+            ?.let { KeyPair(certificateChain.first().publicKey, it) }
+        return ClientCertificate(sslContext.socketFactory, trustManager, device)
     }
 
     private fun decodeCertificates(certificateChainPem: String): List<X509Certificate> {

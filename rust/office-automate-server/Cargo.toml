@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 aes-gcm = "0.10"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.22"
 chrono = "0.4"
@@ -14,6 +15,7 @@ chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 hmac = "0.12"
+http-body-util = "0.1"
 ipnet = "2"
 jsonwebtoken = "9"
 md5 = "0.7"

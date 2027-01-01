@@ -151,6 +151,7 @@ class HouseRepository(private val settingsRepository: SettingsRepository) {
     private suspend fun request(path: String, body: JsonObject?, allowPartial: Boolean = false): String {
         val serverUrl = settingsRepository.serverUrl.first().trimEnd('/')
         val identity = listOf(
+            serverUrl,
             settingsRepository.deviceCertificateAlias.first(),
             settingsRepository.deviceCertificateChainPem.first().hashCode().toString(),
             settingsRepository.jwtToken.first().hashCode().toString(),

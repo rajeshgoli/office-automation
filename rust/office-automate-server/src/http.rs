@@ -1,3 +1,5 @@
+mod android_proof;
+
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -247,6 +249,7 @@ pub(crate) const CONTROLLER_IPC_TOKEN_HEADER: &str = "x-office-automate-controll
 
 #[derive(Clone)]
 struct AppState {
+    android_proofs: Arc<android_proof::Observer>,
     config: AppConfig,
     auth: AuthManager,
     artifacts: ArtifactStore,
@@ -402,6 +405,7 @@ fn build_app_state(
         status_broadcast.clone(),
     );
     let state = AppState {
+        android_proofs: Arc::default(),
         config,
         auth,
         artifacts,
@@ -845,15 +849,20 @@ async fn auth_middleware(
     let route_class = route_authorization_class(request.method(), request.uri().path());
 
     match cloudflare_service_auth {
-        CloudflareAccessServiceAuth::DeviceAllowed(identity)
-            if route_class != RouteAuthorizationClass::AdminUpload =>
-        {
+        CloudflareAccessServiceAuth::DeviceAllowed {
+            identity,
+            fingerprint,
+        } if route_class != RouteAuthorizationClass::AdminUpload => {
+            state
+                .android_proofs
+                .observe(&mut request, fingerprint.as_deref())
+                .await;
             request.extensions_mut().insert(AuthenticatedUser {
                 email: format!("cloudflare_mtls:{identity}"),
             });
             return next.run(request).await;
         }
-        CloudflareAccessServiceAuth::DeviceAllowed(_) => {}
+        CloudflareAccessServiceAuth::DeviceAllowed { .. } => {}
         CloudflareAccessServiceAuth::Rejected => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -1091,7 +1100,10 @@ fn forwarded_for_ip(headers: &HeaderMap) -> Option<IpAddr> {
 }
 
 enum CloudflareAccessServiceAuth {
-    DeviceAllowed(String),
+    DeviceAllowed {
+        identity: String,
+        fingerprint: Option<String>,
+    },
     Rejected,
     AbsentOrUserAccess,
 }
@@ -1130,7 +1142,7 @@ async fn cloudflare_access_service_auth(
     else {
         return CloudflareAccessServiceAuth::AbsentOrUserAccess;
     };
-    let _device = match db::find_active_device_registration_by_common_name(
+    let device = match db::find_active_device_registration_by_common_name(
         &state.config.runtime.database_path,
         &identity,
     ) {
@@ -1141,7 +1153,10 @@ async fn cloudflare_access_service_auth(
             return CloudflareAccessServiceAuth::Rejected;
         }
     };
-    CloudflareAccessServiceAuth::DeviceAllowed(identity)
+    CloudflareAccessServiceAuth::DeviceAllowed {
+        identity,
+        fingerprint: device.public_key_fingerprint,
+    }
 }
 
 async fn status(State(state): State<AppState>) -> Json<Status> {

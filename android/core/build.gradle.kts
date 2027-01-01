@@ -45,8 +45,8 @@ dependencies {
 
     api("com.squareup.okhttp3:okhttp:4.12.0")
     api("com.squareup.okhttp3:logging-interceptor:4.12.0")
-    implementation("org.bouncycastle:bcprov-jdk15to18:1.78.1")
-    implementation("org.bouncycastle:bcpkix-jdk15to18:1.78.1")
+    implementation("org.bouncycastle:bcprov-jdk15to18:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.87")
 
     api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     api("androidx.datastore:datastore-preferences:1.1.1")
