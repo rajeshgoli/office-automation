@@ -15,6 +15,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
 import java.security.KeyFactory
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
@@ -36,10 +37,11 @@ class DeviceProofInterceptorTest {
     private fun signed(
         request: Request,
         app: String = "home",
+        pair: KeyPair = device,
         load: () -> AndroidProofKey = { signingKey },
     ): Request {
         val client = OkHttpClient.Builder()
-            .addInterceptor(DeviceProofInterceptor(origin, app, device, load))
+            .addInterceptor(DeviceProofInterceptor(origin, app, pair, load))
             .addInterceptor { chain ->
                 Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                     .code(200).message("OK").body("".toResponseBody()).build()
@@ -76,6 +78,42 @@ class DeviceProofInterceptorTest {
         assertTrue(pq.verify(decode.decode(signature)))
         assertTrue(proof.length + signature.length < 8192)
         assertNotEquals(metadata, signed(post).header("X-OA-Device-Proof")!!.substringBeforeLast('.'))
+    }
+
+    @Test fun legacyOfficeClientBindsItsRsaKeyAndSignsTheExactRequest() {
+        val rsa = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val request = post.newBuilder().url(origin.resolve("/hvac")!!).build()
+        val sent = signed(request, "office", rsa)
+        assertSame(request.body, sent.body)
+        val proof = sent.header("X-OA-Device-Proof")!!
+        val signature = sent.header("X-OA-ML-DSA-65")!!
+        val metadata = proof.substringBeforeLast('.')
+        val fields = metadata.split('.')
+        assertEquals("v1-rsa", fields[0])
+        assertEquals("office", fields[1])
+        val decode = Base64.getDecoder()
+        assertArrayEquals(rsa.public.encoded, decode.decode(fields[4]))
+        assertEquals(signingKey.publicKey, fields[5])
+        val bodyHash = MessageDigest.getInstance("SHA-256").digest("{}".toByteArray())
+        val message = "OA-ANDROID-REQUEST-V1\n$metadata\nPOST\n/hvac\n" +
+            Base64.getEncoder().encodeToString(bodyHash)
+        val verifier = Signature.getInstance("SHA256withRSA")
+        verifier.initVerify(rsa.public)
+        verifier.update(message.toByteArray())
+        assertTrue(verifier.verify(decode.decode(proof.substringAfterLast('.'))))
+        val provider = BouncyCastleProvider()
+        val pq = Signature.getInstance("ML-DSA-65", provider)
+        pq.initVerify(KeyFactory.getInstance("ML-DSA-65", provider)
+            .generatePublic(X509EncodedKeySpec(decode.decode(fields[5]))))
+        pq.update(message.toByteArray())
+        assertTrue(pq.verify(decode.decode(signature)))
+        assertTrue(proof.length + signature.length < 8192)
+    }
+
+    @Test fun unsupportedRsaSizeKeepsOriginalRequestWithoutProvisioning() {
+        val other = KeyPairGenerator.getInstance("RSA").apply { initialize(3072) }.generateKeyPair()
+        val request = Request.Builder().url(origin.resolve("/status")!!).build()
+        assertSame(request, signed(request, "office", other) { throw AssertionError("unexpected key") })
     }
 
     @Test fun signsOfficeReadsSocketAndCommandsAndHomeReads() {
