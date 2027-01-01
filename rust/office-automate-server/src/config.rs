@@ -216,6 +216,23 @@ pub struct HomeGarageConfig {
     pub topic_prefix: String,
     /// What the apps call it.
     pub name: String,
+    /// When absent, keep using the existing sensor broker.
+    pub mqtt_tls: Option<GarageMqttTls>,
+}
+
+/// A dedicated MQTT broker for the garage. Only paths, no secrets, appear
+/// in the application config. Switching back to plaintext is never automatic.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GarageMqttTls {
+    pub listen: std::net::SocketAddr,
+    pub server_cert: PathBuf,
+    pub server_key: PathBuf,
+    pub password_file: PathBuf,
+    /// Bring up the TLS listener without changing where the apps send
+    /// commands. Once false, the garage uses only the TLS broker.
+    #[serde(default)]
+    pub stage_only: bool,
 }
 
 impl Default for HomeGarageConfig {
@@ -223,6 +240,7 @@ impl Default for HomeGarageConfig {
         Self {
             topic_prefix: String::new(),
             name: "Garage".to_string(),
+            mqtt_tls: None,
         }
     }
 }

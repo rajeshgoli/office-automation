@@ -1430,11 +1430,12 @@ impl HomeState {
         if !self.enabled() {
             return None;
         }
-        Some(crate::garage::start(
+        Some(crate::garage::start_configured(
             garage,
             mqtt_host,
             mqtt_port,
             credentials,
+            self.config.garage.mqtt_tls.as_ref(),
         ))
     }
 
