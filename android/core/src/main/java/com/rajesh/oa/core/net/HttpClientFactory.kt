@@ -13,6 +13,7 @@ import java.security.KeyPair
 import java.security.Principal
 import java.security.KeyStore
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -24,6 +25,17 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
+
+// Both Keystore and older app-stored enrollments can be EC or RSA. Use the
+// same identity for TLS and request proofs, regardless of its storage location.
+internal fun selectClientIdentity(
+    certificateKey: PublicKey,
+    keyStoreKey: PrivateKey?,
+    loadStoredKey: () -> PrivateKey?,
+): KeyPair? {
+    val privateKey = keyStoreKey ?: loadStoredKey() ?: return null
+    return KeyPair(certificateKey, privateKey)
+}
 
 class HttpClientFactory(
     private val settingsRepository: com.rajesh.oa.core.data.SettingsRepository,
@@ -72,7 +84,7 @@ class HttpClientFactory(
                 .onSuccess { sslConfig ->
                     sslConfig?.let { (sslSocketFactory, trustManager, device) ->
                         builder.sslSocketFactory(sslSocketFactory, trustManager)
-                        if (includeBearerAuth && device != null) {
+                        if (includeBearerAuth) {
                             val context = settingsRepository.applicationContext
                             val app = when (context.packageName) {
                                 "com.rajesh.officeclimate" -> "office"
@@ -101,7 +113,7 @@ class HttpClientFactory(
     private data class ClientCertificate(
         val socketFactory: SSLSocketFactory,
         val trustManager: X509TrustManager,
-        val device: KeyPair?,
+        val device: KeyPair,
     )
 
     private fun loadClientCertificate(
@@ -114,14 +126,14 @@ class HttpClientFactory(
             return null
         }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val enrolled = loadPrivateKeyFromStore(keyStore, alias)
-        val privateKey = enrolled
-            ?: decodePrivateKey(legacyPrivateKeyPkcs8)
-            ?: return null
+        val device = selectClientIdentity(
+            certificateChain.first().publicKey,
+            loadPrivateKeyFromStore(keyStore, alias),
+        ) { decodePrivateKey(legacyPrivateKeyPkcs8) } ?: return null
 
         val keyManager = SingleAliasKeyManager(
             alias = alias,
-            privateKey = privateKey,
+            privateKey = device.private,
             certificateChain = certificateChain.toTypedArray(),
         )
 
@@ -141,14 +153,6 @@ class HttpClientFactory(
             )
         }
 
-        // Older Office enrollments used RSA, both in Keystore and in the
-        // legacy PKCS#8 slot. Reuse the key already selected for client TLS.
-        val device = when {
-            privateKey.algorithm.equals("RSA", ignoreCase = true) ||
-                (enrolled != null && enrolled.algorithm.equals("EC", ignoreCase = true)) ->
-                KeyPair(certificateChain.first().publicKey, privateKey)
-            else -> null
-        }
         return ClientCertificate(sslContext.socketFactory, trustManager, device)
     }
 

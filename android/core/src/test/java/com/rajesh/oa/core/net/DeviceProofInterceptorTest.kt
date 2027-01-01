@@ -20,6 +20,7 @@ import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import javax.crypto.KeyGenerator
@@ -78,6 +79,42 @@ class DeviceProofInterceptorTest {
         assertTrue(pq.verify(decode.decode(signature)))
         assertTrue(proof.length + signature.length < 8192)
         assertNotEquals(metadata, signed(post).header("X-OA-Device-Proof")!!.substringBeforeLast('.'))
+    }
+
+    @Test fun storedOfficeEcIdentitySignsWithTheOriginalCertificateKey() {
+        val stored = device.private.encoded
+        val identity = checkNotNull(selectClientIdentity(device.public, null) {
+            KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(stored))
+        })
+        val request = Request.Builder().url(origin.resolve("/status")!!).build()
+        val sent = signed(request, "office", identity)
+        val proof = sent.header("X-OA-Device-Proof")!!
+        val metadata = proof.substringBeforeLast('.')
+        val fields = metadata.split('.')
+        assertEquals("v1", fields[0])
+        assertEquals("office", fields[1])
+        assertArrayEquals(device.public.encoded, Base64.getDecoder().decode(fields[4]))
+        assertNotNull(sent.header("X-OA-ML-DSA-65"))
+        val digest = MessageDigest.getInstance("SHA-256").digest(ByteArray(0))
+        val message = "OA-ANDROID-REQUEST-V1\n$metadata\nGET\n/status\n" + Base64.getEncoder().encodeToString(digest)
+        val verifier = Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(device.public)
+        verifier.update(message.toByteArray())
+        assertTrue(verifier.verify(Base64.getDecoder().decode(proof.substringAfterLast('.'))))
+    }
+
+    @Test fun clientIdentityPrefersKeystoreAndRequiresAnExistingPrivateKey() {
+        val identity = selectClientIdentity(device.public, device.private) { error("unexpected fallback") }
+        assertSame(device.private, identity?.private)
+        assertNull(selectClientIdentity(device.public, null) { null })
+    }
+
+    @Test fun unsupportedEcSizeKeepsOriginalRequestWithoutProvisioning() {
+        val other = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp384r1"))
+        }.generateKeyPair()
+        val request = Request.Builder().url(origin.resolve("/status")!!).build()
+        assertSame(request, signed(request, "office", other) { throw AssertionError("unexpected key") })
     }
 
     @Test fun legacyOfficeClientBindsItsRsaKeyAndSignsTheExactRequest() {

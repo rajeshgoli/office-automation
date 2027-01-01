@@ -9,6 +9,7 @@ import java.security.KeyPair
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 
@@ -70,10 +71,11 @@ internal class DeviceProofInterceptor(
                 if (publicKey.modulus.bitLength() != 2048 || publicKey.encoded.size != 294) return request
                 "v1-rsa" to "SHA256withRSA"
             }
-            else -> {
-                if (!publicKey.algorithm.equals("EC", ignoreCase = true)) return request
+            is ECPublicKey -> {
+                if (publicKey.params.curve.field.fieldSize != 256 || publicKey.encoded.size != 91) return request
                 "v1" to "SHA256withECDSA"
             }
+            else -> return request
         }
         val key = loadKey()
         val encoder = Base64.getEncoder()
