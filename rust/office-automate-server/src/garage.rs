@@ -278,60 +278,121 @@ fn unix_now() -> f64 {
         .unwrap_or_default()
 }
 
-/// Subscribes to the board's topics on the local broker and keeps the door
-/// state current, reconnecting when the broker drops. Each connection gets a
-/// fresh client, and commands are refused while there is none, so nothing
-/// sent during an outage is delivered when the connection comes back.
+mod tls;
+
+const CLIENT_ID: &str = "office-automate-garage";
+
+fn legacy_options(host: &str, port: u16, credentials: Option<(String, String)>) -> MqttOptions {
+    let host = match host.trim() {
+        "" | "0.0.0.0" => "127.0.0.1",
+        other => other,
+    };
+    let mut options = MqttOptions::new(CLIENT_ID, (host, port));
+    if let Some((username, password)) = credentials {
+        options.set_credentials(username, password);
+    }
+    options
+}
+
+/// Listen to the original shared broker.
 pub fn start(
     garage: Arc<Garage>,
     host: &str,
     port: u16,
     credentials: Option<(String, String)>,
 ) -> JoinHandle<()> {
-    // The broker listens on every interface; connect to it locally.
-    let host = match host.trim() {
-        "" | "0.0.0.0" => "127.0.0.1".to_string(),
-        other => other.to_string(),
+    tokio::spawn(listen(garage, legacy_options(host, port, credentials)))
+}
+
+pub(crate) fn start_configured(
+    garage: Arc<Garage>,
+    host: &str,
+    port: u16,
+    credentials: Option<(String, String)>,
+    tls: Option<&crate::config::GarageMqttTls>,
+) -> JoinHandle<()> {
+    let Some(tls) = tls else {
+        return start(garage, host, port, credentials);
     };
-    tokio::spawn(async move {
-        let filter = format!("{}/#", garage.prefix);
+    let legacy = tls
+        .stage_only
+        .then(|| legacy_options(host, port, credentials));
+    let listener = tls::Listener::load(tls, port);
+    tokio::spawn(run_tls(garage, listener, legacy))
+}
+
+// In staging, the TLS broker has no link to the app. Once active, even a
+// failure to load keys or bind the listener must never select the old broker.
+async fn run_tls(
+    garage: Arc<Garage>,
+    listener: Result<tls::Listener>,
+    legacy: Option<MqttOptions>,
+) {
+    if let Some(legacy) = legacy {
+        tracing::info!("garage: staging TLS listener, app still uses the legacy broker");
+        tokio::join!(
+            async {
+                let staged = async { listener?.serve(&garage.prefix).await };
+                if let Err(error) = staged.await {
+                    tracing::error!("garage: TLS staging failed: {error:#}");
+                }
+            },
+            listen(garage.clone(), legacy)
+        );
+        return;
+    }
+    let result = async {
+        let listener = listener?;
+        let options = listener.options();
+        tokio::select! {
+            biased;
+            result = listener.serve(&garage.prefix) => result,
+            _ = listen(garage.clone(), options) => bail!("garage MQTT client stopped"),
+        }
+    }
+    .await;
+    garage.disconnected();
+    if let Err(error) = result {
+        tracing::error!("garage: TLS unavailable, garage offline: {error:#}");
+    }
+}
+
+/// Subscribes to the board's topics, reconnecting when the broker drops.
+/// Each connection gets a fresh client so no queued command can be sent
+/// when the connection returns.
+async fn listen(garage: Arc<Garage>, mut options: MqttOptions) {
+    options.set_keep_alive(30);
+    let filter = format!("{}/#", garage.prefix);
+    loop {
+        let (client, mut event_loop) = AsyncClient::builder(options.clone()).capacity(20).build();
         loop {
-            let mut options = MqttOptions::new("office-automate-garage", (host.as_str(), port));
-            options.set_keep_alive(30);
-            if let Some((username, password)) = &credentials {
-                options.set_credentials(username.clone(), password.clone());
-            }
-            let (client, mut event_loop) = AsyncClient::builder(options).capacity(20).build();
-            loop {
-                match event_loop.poll().await {
-                    Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                        if let Err(error) = client.subscribe(filter.clone(), QoS::AtMostOnce).await
-                        {
-                            tracing::warn!("garage: failed to subscribe to {filter}: {error:#}");
-                        }
-                        *garage.client.lock().expect("garage lock") = Some(client.clone());
+            match event_loop.poll().await {
+                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                    if let Err(error) = client.subscribe(filter.clone(), QoS::AtMostOnce).await {
+                        tracing::warn!("garage: failed to subscribe to {filter}: {error:#}");
                     }
-                    Ok(Event::Incoming(Incoming::Publish(message))) => {
-                        garage.apply_message(
-                            &String::from_utf8_lossy(&message.topic),
-                            &message.payload,
-                            message.retain,
-                            unix_now(),
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!("garage: MQTT connection lost: {error:#}");
-                        garage.disconnected();
-                        break;
-                    }
+                    *garage.client.lock().expect("garage lock") = Some(client.clone());
+                }
+                Ok(Event::Incoming(Incoming::Publish(message))) => {
+                    garage.apply_message(
+                        &String::from_utf8_lossy(&message.topic),
+                        &message.payload,
+                        message.retain,
+                        unix_now(),
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!("garage: MQTT connection lost: {error:#}");
+                    garage.disconnected();
+                    break;
                 }
             }
-            // Drop this client and anything still queued on it.
-            drop(event_loop);
-            time::sleep(Duration::from_secs(5)).await;
         }
-    })
+        // Drop this client and anything still queued on it.
+        drop(event_loop);
+        time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 #[cfg(test)]

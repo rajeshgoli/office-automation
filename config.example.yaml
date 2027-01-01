@@ -217,6 +217,15 @@ telemetry:
 # this server's broker. Set to that block's topic_prefix to show the door in
 # the Home app. Closing always needs a confirm; nothing closes it automatically.
 # home:
+#   enabled: true  # garage monitoring requires Home to be enabled
 #   garage:
 #     topic_prefix: "ratgdo/garage"
 #     name: "Garage"
+#     # Optional separate, authenticated garage broker. No effect on Qingping.
+#     # See docs/deployment/garage-mqtt.md for staging and rollback.
+#     mqtt_tls:
+#       listen: "192.0.2.1:8883"  # replace with the server's local IP and a dedicated port
+#       server_cert: /absolute/path/to/server.pem
+#       server_key: /absolute/path/to/server-key.pem
+#       password_file: /absolute/path/to/garage-password
+#       stage_only: true  # false routes the app exclusively over TLS
